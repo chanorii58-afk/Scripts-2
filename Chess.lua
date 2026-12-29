@@ -3,11 +3,17 @@
 	Chat: /chess  /manual  /mover  /unchess  /rating checker  /off rating checker
 	Move by chat: e2 e4
 	Needs the game's Build, Paint, Delete and Shape tools.
+	Your character flies next to the blocks while building, then returns.
 ]]
 
 local CONFIG = {
-	SPEED = 200, -- remotes per second (lower it if you lag or get kicked)
-	PARALLEL = 24, -- bricks built at the same time
+	SPEED = 100, -- build / paint / delete calls per second
+	SHAPE_GAP = 0.08, -- seconds between reshapes (raised automatically if the game ignores some)
+	PARALLEL = 10, -- blocks being worked on at once
+	REACH = 20, -- studs: how close your character gets to each block
+	FLY_SPEED = 150,
+	TRIES = 4, -- attempts per block
+	PAINT_MODE = "both \u{1F91D}",
 	LIGHT = Color3.fromRGB(255, 255, 255),
 	DARK = Color3.fromRGB(64, 64, 64),
 	-- blueprint colour -> black team colour (white team keeps the blueprint colours)
@@ -29,6 +35,7 @@ local QUEEN_JSON = [==[{"styles":[{"s":[1,1,1],"col":12632256,"m":"Metal","c":"P
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local TextChatService = game:GetService("TextChatService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
@@ -208,7 +215,78 @@ local function makeKing()
 	return merge(boxes)
 end
 
-local BLUEPRINTS = {
+-- Reshaping is slow (one stud per call) but copying a neighbouring block is one call.
+-- So each box is cut into the pieces that are quickest to make, e.g. a 12x1x12 slab
+-- becomes one reshaped 4x1x4 block and eight copies of it.
+local cuts = {}
+
+local function reshapes(x, y, z)
+	-- from a 1x1x1 ("detailed") block or a 4x4x4 ("normal") block, whichever is nearer
+	return math.min(x + y + z - 3, math.abs(x - 4) + math.abs(y - 4) + math.abs(z - 4))
+end
+
+local function bestCut(x, y, z)
+	local key = x * 10000 + y * 100 + z
+	local best = cuts[key]
+	if best then
+		return best
+	end
+	local RESHAPE, CALL = 0.08, 0.04
+	best = { cost = reshapes(x, y, z) * RESHAPE + CALL }
+	for a = 1, math.min(x, 6) do
+		for b = 1, math.min(y, 6) do
+			for c = 1, math.min(z, 6) do
+				if x % a == 0 and y % b == 0 and z % c == 0 then
+					local count = math.floor(x / a) * math.floor(y / b) * math.floor(z / c)
+					local cost = reshapes(a, b, c) * RESHAPE + count * CALL
+					if cost < best.cost - 1e-9 then
+						best = { cost = cost, tile = { a, b, c } }
+					end
+				end
+			end
+		end
+	end
+	local size = { x, y, z }
+	for axis = 1, 3 do
+		for at = 1, math.floor(size[axis] / 2) do
+			local one, two = { x, y, z }, { x, y, z }
+			one[axis], two[axis] = at, size[axis] - at
+			local cost = bestCut(one[1], one[2], one[3]).cost + bestCut(two[1], two[2], two[3]).cost
+			if cost < best.cost - 1e-9 then
+				best = { cost = cost, axis = axis, at = at }
+			end
+		end
+	end
+	cuts[key] = best
+	return best
+end
+
+local function cutUp(b, out)
+	local x, y, z = b[4], b[5], b[6]
+	local cut = bestCut(x, y, z)
+	if cut.axis then
+		local one, two = table.clone(b), table.clone(b)
+		one[cut.axis + 3] = cut.at
+		two[cut.axis] = b[cut.axis] + cut.at
+		two[cut.axis + 3] = b[cut.axis + 3] - cut.at
+		cutUp(one, out)
+		cutUp(two, out)
+	elseif cut.tile then
+		local a, h, c = cut.tile[1], cut.tile[2], cut.tile[3]
+		for i = 0, math.floor(x / a) - 1 do
+			for j = 0, math.floor(y / h) - 1 do
+				for k = 0, math.floor(z / c) - 1 do
+					table.insert(out, { b[1] + i * a, b[2] + j * h, b[3] + k * c, a, h, c, c = b.c, m = b.m })
+				end
+			end
+		end
+	else
+		table.insert(out, b)
+	end
+end
+
+-- SHAPES: the outline of each piece (used by the hologram). BLUEPRINTS: the blocks to build.
+local SHAPES = {
 	Pawn = makePawn(),
 	Rook = merge(parseBlueprint(ROOK_JSON)),
 	Knight = merge(parseBlueprint(KNIGHT_JSON)),
@@ -216,6 +294,14 @@ local BLUEPRINTS = {
 	Queen = merge(parseBlueprint(QUEEN_JSON)),
 	King = makeKing(),
 }
+
+local BLUEPRINTS = {}
+for kind, boxes in pairs(SHAPES) do
+	BLUEPRINTS[kind] = {}
+	for _, b in ipairs(boxes) do
+		cutUp(b, BLUEPRINTS[kind])
+	end
+end
 
 ---------------------------------------------------------------- chess engine (rules + move ratings)
 --@@ENGINE_START
@@ -563,77 +649,12 @@ do
 end
 --@@ENGINE_END
 
----------------------------------------------------------------- game tools
+---------------------------------------------------------------- builder
+-- Builds and deletes the way BuildSaver does: holds the tools together, flies within
+-- reach, copies neighbouring blocks, reshapes what is left, then checks every block.
 
-local GAME_TOOLS = { "Build", "Paint", "Delete", "Shape" }
-local PAINT_MODE = "both \xF0\x9F\xA4\x9D"
-
-local function findTool(name)
-	local character, backpack = LP.Character, LP:FindFirstChildOfClass("Backpack")
-	return (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name))
-end
-
-local function moveTools(toCharacter)
-	if not state.equipMode then
-		return
-	end
-	local parent = toCharacter and LP.Character or LP:FindFirstChildOfClass("Backpack")
-	for _, name in ipairs(GAME_TOOLS) do
-		local tool = findTool(name)
-		if tool and parent then
-			tool.Parent = parent
-		end
-	end
-end
-
-local nextSlot = 0
-local function fire(toolName, ...)
-	local now = os.clock()
-	nextSlot = math.max(nextSlot, now)
-	local delay = nextSlot - now
-	nextSlot = nextSlot + 1 / CONFIG.SPEED
-	if delay > 0.015 then
-		task.wait(delay)
-	end
-	local tool = findTool(toolName)
-	local holder = tool and tool:FindFirstChild("Script")
-	local event = holder and holder:FindFirstChild("Event")
-	if not event then
-		error("Can't find your " .. toolName .. " tool", 0)
-	end
-	event:FireServer(...)
-end
-
----------------------------------------------------------------- brick tracking
-
-local bricksRoot = workspace:WaitForChild("Bricks", 10)
-assert(bricksRoot, "Chess: this game has no workspace.Bricks folder")
-
-local brickOwner = {}
-local grid = {}
-local waiters = {}
-local waiterCount = 0
-
-local function cellKey(x, y, z)
-	return x .. "," .. y .. "," .. z
-end
-
-local function eachCell(mn, mx, fn)
-	for x = mn.X, mx.X - 1 do
-		for y = mn.Y, mx.Y - 1 do
-			for z = mn.Z, mx.Z - 1 do
-				fn(cellKey(x, y, z))
-			end
-		end
-	end
-end
-
-local function mark(brick)
-	local mn, mx = brick.Position - brick.Size / 2, brick.Position + brick.Size / 2
-	eachCell(Vector3.new(round(mn.X), round(mn.Y), round(mn.Z)), Vector3.new(round(mx.X), round(mx.Y), round(mx.Z)), function(k)
-		grid[k] = brick
-	end)
-end
+local brickOwner = {} -- brick -> board or piece it belongs to
+local Builder = {}
 
 local function addBrick(owner, brick)
 	if brickOwner[brick] ~= owner then
@@ -642,432 +663,1336 @@ local function addBrick(owner, brick)
 	end
 end
 
-connect(bricksRoot.DescendantAdded, function(brick)
-	if not brick:IsA("BasePart") or brick.Parent.Name ~= LP.Name then
-		return
+do
+	local G = 4
+	local AXES = { "X", "Y", "Z" }
+	local UNIT = { X = Vector3.new(1, 0, 0), Y = Vector3.new(0, 1, 0), Z = Vector3.new(0, 0, 1) }
+	local FACE = {
+		X = { [1] = Enum.NormalId.Right, [-1] = Enum.NormalId.Left },
+		Y = { [1] = Enum.NormalId.Top, [-1] = Enum.NormalId.Bottom },
+		Z = { [1] = Enum.NormalId.Back, [-1] = Enum.NormalId.Front },
+	}
+	local HOLD_TOOLS = { "Build", "Paint", "Shape" }
+	local WORDS = {
+		concrete = { "concrete", "stone" }, metal = { "metal" }, smooth = { "smooth", "plastic" },
+		planks = { "planks", "wood" }, bricks = { "bricks", "brick" },
+	}
+	local ENUMS = { concrete = "Concrete", metal = "Metal", smooth = "SmoothPlastic", planks = "WoodPlanks", bricks = "Brick" }
+
+	-- what has been found out about the game's tools
+	state.learned = state.learned or { invert = false, words = {} }
+	local learned = state.learned
+
+	local claimed = setmetatable({}, { __mode = "k" }) -- brick -> block it is
+	local pending = {} -- build calls that have not been answered yet
+	local reserved = {} -- space those calls will fill
+	local nextSend, lastShape, lastSlowdown = 0, 0, 0
+	local misses, hits = 0, 0 -- recent reshape calls that were ignored / obeyed
+	local peak = nil
+	local reach = CONFIG.REACH
+
+	local function bricksRoot()
+		return workspace:FindFirstChild("Bricks")
 	end
-	local best, bestScore
-	for w in pairs(waiters) do
-		local d = (brick.Position - w.center).Magnitude
-		if d <= w.radius then
-			-- unfilled requests first, then the closest, then the newest
-			local score = (w.brick and 1000 or 0) + d * 10 - w.id / 1000000
-			if not bestScore or score < bestScore then
-				best, bestScore = w, score
-			end
-		end
+
+	local function myFolder()
+		local root = bricksRoot()
+		return root and root:FindFirstChild(LP.Name)
 	end
-	if best then
-		best.brick = best.brick or brick
-		addBrick(best.owner, brick)
-	end
-end)
 
-local function expect(center, radius, owner)
-	waiterCount = waiterCount + 1
-	local w = { center = center, radius = radius, owner = owner, id = waiterCount }
-	waiters[w] = true
-	return w
-end
-
-local function forget(w)
-	-- keep listening a little so a laggy brick is still tracked (and deletable)
-	task.delay(6, function()
-		waiters[w] = nil
-	end)
-end
-
-local AXES = {
-	{ key = "X", pos = Enum.NormalId.Right, neg = Enum.NormalId.Left, vec = Vector3.new(1, 0, 0) },
-	{ key = "Y", pos = Enum.NormalId.Top, neg = Enum.NormalId.Bottom, vec = Vector3.new(0, 1, 0) },
-	{ key = "Z", pos = Enum.NormalId.Back, neg = Enum.NormalId.Front, vec = Vector3.new(0, 0, 1) },
-}
-
-local function normalId(n)
-	for _, a in ipairs(AXES) do
-		if n[a.key] > 0.5 then
-			return a.pos
-		elseif n[a.key] < -0.5 then
-			return a.neg
-		end
-	end
-	return Enum.NormalId.Top
-end
-
-local function sameBox(brick, mn, mx)
-	local low, high = brick.Position - brick.Size / 2, brick.Position + brick.Size / 2
-	return (low - mn).Magnitude < 0.15 and (high - mx).Magnitude < 0.15
-end
-
-local function resizeTo(brick, mn, mx)
-	local step = state.cal.step
-	for _ = 1, 3 do
-		if cancelled or not brick.Parent then
+	local function isMine(part)
+		local root = bricksRoot()
+		if not root or not part:IsDescendantOf(root) then
 			return false
 		end
-		if sameBox(brick, mn, mx) then
+		local mine = myFolder()
+		return not mine or part:IsDescendantOf(mine)
+	end
+
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Include
+
+	local function partsAt(center, size)
+		local root = bricksRoot()
+		if not root then
+			return {}
+		end
+		overlapParams.FilterDescendantsInstances = { root }
+		return workspace:GetPartBoundsInBox(CFrame.new(center), size, overlapParams)
+	end
+
+	local function getRoot()
+		local character = LP.Character
+		return character and character:FindFirstChild("HumanoidRootPart"), character
+	end
+
+	local function distTo(position)
+		local root = getRoot()
+		return root and (root.Position - position).Magnitude or 0
+	end
+
+	local function lag()
+		local ok, ping = pcall(function()
+			return LP:GetNetworkPing()
+		end)
+		return math.clamp((ok and ping or 0.1) * 2 + 0.15, 0.25, 1.2)
+	end
+
+	local function patience()
+		return math.clamp((peak or lag()) * 1.5 + 0.3, 0.9, 3)
+	end
+
+	local function pace()
+		local now = os.clock()
+		nextSend = math.max(nextSend, now)
+		local wait = nextSend - now
+		nextSend = nextSend + 1 / CONFIG.SPEED
+		if wait > 0.015 then
+			task.wait(wait)
+		end
+	end
+
+	-------------------------------- tools
+
+	local held, hidden, guiConns = {}, {}, {}
+
+	local function findTool(name)
+		local character = LP.Character
+		local backpack = LP:FindFirstChildOfClass("Backpack")
+		local tool = (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name))
+		return tool, character, backpack
+	end
+
+	local function remoteOf(tool)
+		local holder = tool and tool:FindFirstChild("Script")
+		return holder and holder:FindFirstChild("Event")
+	end
+
+	-- puts a tool in your hand without putting the others away
+	local function hold(name)
+		local tool, character = findTool(name)
+		if not tool or not character then
+			return false
+		end
+		if held[tool] == nil then
+			held[tool] = tool.ManualActivationOnly == true
+		end
+		tool.ManualActivationOnly = true -- a stray tap must not use it
+		if tool.Parent ~= character then
+			tool.Parent = character
 			return true
 		end
-		local low, high = brick.Position - brick.Size / 2, brick.Position + brick.Size / 2
-		local grow, shrink = {}, {}
-		local function plan(face, dir, n)
-			if n ~= 0 then
-				table.insert(n > 0 and grow or shrink, { face = face, dir = dir, n = math.abs(n), mode = n > 0 and "increase" or "decrease" })
-			end
-		end
-		for _, a in ipairs(AXES) do
-			plan(a.pos, a.vec, round((mx[a.key] - high[a.key]) / step))
-			plan(a.neg, -a.vec, round((low[a.key] - mn[a.key]) / step))
-		end
-		local total = 0
-		for _, list in ipairs({ grow, shrink }) do
-			for _, op in ipairs(list) do
-				for _ = 1, op.n do
-					fire("Shape", brick, op.face, brick.Position + op.dir * (math.abs(brick.Size:Dot(op.dir)) / 2), op.mode)
-					total = total + 1
-				end
-			end
-		end
-		waitFor(function()
-			return sameBox(brick, mn, mx) or not brick.Parent
-		end, 1 + total * 0.05)
-	end
-	return brick.Parent ~= nil and sameBox(brick, mn, mx)
-end
-
-local function supportBelow(mn, mx)
-	for x = mn.X, mx.X - 1 do
-		for z = mn.Z, mx.Z - 1 do
-			local b = grid[cellKey(x, mn.Y - 1, z)]
-			if b and b.Parent then
-				return b, Vector3.new(x, mn.Y, z)
-			end
-		end
-	end
-	return nil
-end
-
--- which brick to build against, the face normal, and a 1x1x1 cell inside the target box
-local function findSupport(job)
-	local mn, mx = job.mn, job.mx
-	local below, cell = supportBelow(mn, mx)
-	if below then
-		return below, Vector3.new(0, 1, 0), cell
-	end
-	local function look(x, y, z)
-		local b = grid[cellKey(x, y, z)]
-		return b and b.Parent and b or nil
-	end
-	for y = mn.Y, mx.Y - 1 do
-		for z = mn.Z, mx.Z - 1 do
-			local b = look(mn.X - 1, y, z)
-			if b then
-				return b, Vector3.new(1, 0, 0), Vector3.new(mn.X, y, z)
-			end
-			b = look(mx.X, y, z)
-			if b then
-				return b, Vector3.new(-1, 0, 0), Vector3.new(mx.X - 1, y, z)
-			end
-		end
-		for x = mn.X, mx.X - 1 do
-			local b = look(x, y, mn.Z - 1)
-			if b then
-				return b, Vector3.new(0, 0, 1), Vector3.new(x, y, mn.Z)
-			end
-			b = look(x, y, mx.Z)
-			if b then
-				return b, Vector3.new(0, 0, -1), Vector3.new(x, y, mx.Z - 1)
-			end
-		end
-	end
-	for x = mn.X, mx.X - 1 do
-		for z = mn.Z, mx.Z - 1 do
-			local b = look(x, mx.Y, z)
-			if b then
-				return b, Vector3.new(0, -1, 0), Vector3.new(x, mx.Y - 1, z)
-			end
-		end
-	end
-	local ground = job.owner.ground
-	return (ground and ground.Parent) and ground or workspace.Terrain, Vector3.new(0, 1, 0), mn
-end
-
-local function paint(brick, job)
-	fire("Paint", brick, Enum.NormalId.Top, brick.Position + Vector3.new(0, brick.Size.Y / 2, 0), PAINT_MODE, job.color, job.material, "")
-end
-
-local function buildBrick(job)
-	local mn, mx = job.mn, job.mx
-	local target, n, cell = findSupport(job)
-	local cx, cy, cz = math.ceil(mn.X / 4) * 4, math.ceil(mn.Y / 4) * 4, math.ceil(mn.Z / 4) * 4
-	local fits = cy == mn.Y and cx + 4 <= mx.X and cy + 4 <= mx.Y and cz + 4 <= mx.Z
-	local brick
-	for attempt = 1, 2 do
-		if cancelled then
-			return false
-		end
-		local mode, size, low
-		if fits and attempt == 1 then
-			mode, size, low = "normal", 4, Vector3.new(cx, cy, cz)
-		else
-			mode, size = "detailed", state.cal.detail
-			low = Vector3.new(math.floor(cell.X / size) * size, math.floor(cell.Y / size) * size, math.floor(cell.Z / size) * size)
-		end
-		local center = low + Vector3.new(size / 2, size / 2, size / 2)
-		local w = expect(center, size / 2 + 0.3, job.owner)
-		fire("Build", target, normalId(n), center - n * (size / 2) + n * 0.01, mode)
-		waitFor(function()
-			return w.brick ~= nil
-		end, 2.5)
-		forget(w)
-		brick = w.brick
-		if brick then
-			break
-		end
-	end
-	if not brick then
 		return false
 	end
-	job.brick = brick
-	local ok = sameBox(brick, mn, mx) or resizeTo(brick, mn, mx)
-	mark(brick)
-	paint(brick, job)
-	return ok
-end
 
-local function buildAll(jobs, label, isRetry)
-	moveTools(true)
-	local plan = {}
-	for i, job in ipairs(jobs) do
-		eachCell(job.mn, job.mx, function(k)
-			plan[k] = i
-		end)
+	local function remote(name)
+		if hold(name) then
+			task.wait(0.15)
+		end
+		local event = remoteOf(findTool(name))
+		if not event then
+			error("Can't find your " .. name .. " tool", 0)
+		end
+		return event
 	end
 
-	-- build order: start from what is supported, then spread to touching bricks
-	local order, queued, children, ready = {}, {}, {}, {}
-	local function enqueue(i, parent)
-		if queued[i] then
+	local function refresh(name)
+		local tool, character, backpack = findTool(name)
+		if tool and backpack and tool.Parent == character then
+			tool.Parent = backpack
+			task.wait(0.05)
+		end
+		hold(name)
+		task.wait(0.15)
+	end
+
+	-- hides whatever the game tools put on screen while they are all held
+	local function holdAll()
+		local playerGui = LP:FindFirstChildOfClass("PlayerGui")
+		if playerGui and #guiConns == 0 then
+			local function hide(screen)
+				if screen:IsA("ScreenGui") and screen ~= state.gui and screen.Enabled then
+					hidden[screen] = true
+					screen.Enabled = false
+				end
+			end
+			local wasOff = {}
+			for _, screen in ipairs(playerGui:GetChildren()) do
+				if screen:IsA("ScreenGui") and not screen.Enabled then
+					table.insert(wasOff, screen)
+				end
+			end
+			table.insert(guiConns, playerGui.ChildAdded:Connect(function(screen)
+				task.defer(hide, screen)
+			end))
+			task.delay(0.3, function()
+				for _, screen in ipairs(wasOff) do
+					if #guiConns > 0 then
+						hide(screen)
+					end
+				end
+			end)
+		end
+		for _, name in ipairs(HOLD_TOOLS) do
+			hold(name)
+		end
+		task.wait(0.3)
+	end
+
+	local function releaseTools()
+		for _, c in ipairs(guiConns) do
+			c:Disconnect()
+		end
+		table.clear(guiConns)
+		-- shown again first, so each tool's own script can put its GUI away as usual
+		for screen in pairs(hidden) do
+			pcall(function()
+				screen.Enabled = true
+			end)
+		end
+		table.clear(hidden)
+		local backpack = LP:FindFirstChildOfClass("Backpack")
+		for tool, manual in pairs(held) do
+			pcall(function()
+				tool.ManualActivationOnly = manual
+				if backpack and tool.Parent == LP.Character then
+					tool.Parent = backpack
+				end
+			end)
+		end
+		table.clear(held)
+	end
+
+	-------------------------------- moving your character
+
+	local mover = {}
+
+	local function letGo()
+		if mover.beat then
+			mover.beat:Disconnect()
+		end
+		if mover.noclip then
+			mover.noclip:Disconnect()
+		end
+		for part, value in pairs(mover.saved or {}) do
+			if part.Parent then
+				part.CanCollide = value
+			end
+		end
+		table.clear(mover)
+	end
+
+	local function takeHold()
+		local root, character = getRoot()
+		if not root then
+			return false
+		end
+		mover.root, mover.origin = root, root.CFrame
+		mover.pos, mover.target = root.Position, root.Position
+		mover.saved = {}
+		for _, p in ipairs(character:GetDescendants()) do
+			if p:IsA("BasePart") then
+				mover.saved[p] = p.CanCollide
+			end
+		end
+		mover.noclip = RunService.Stepped:Connect(function()
+			for p in pairs(mover.saved or {}) do
+				p.CanCollide = false
+			end
+		end)
+		mover.beat = RunService.Heartbeat:Connect(function(dt)
+			if getRoot() ~= mover.root then
+				letGo()
+				return
+			end
+			local delta = mover.target - mover.pos
+			local step = CONFIG.FLY_SPEED * dt
+			if delta.Magnitude <= step then
+				mover.pos = mover.target
+			else
+				mover.pos = mover.pos + delta.Unit * step
+			end
+			mover.root.CFrame = CFrame.new(mover.pos) * (mover.origin - mover.origin.Position)
+			mover.root.AssemblyLinearVelocity = Vector3.zero
+			mover.root.AssemblyAngularVelocity = Vector3.zero
+		end)
+		return true
+	end
+
+	local function flyTo(position, always)
+		if not mover.root and not takeHold() then
 			return
 		end
-		queued[i] = true
-		table.insert(order, i)
-		if parent then
-			children[parent] = children[parent] or {}
-			table.insert(children[parent], i)
-		else
-			table.insert(ready, i)
+		mover.target = position
+		while mover.root and (mover.target - mover.pos).Magnitude > 0.1 and (always or not cancelled) do
+			task.wait()
+		end
+		task.wait(lag() * 0.5) -- let the game see where you are now
+	end
+
+	-- goes within reach of a spot, standing towards "middle" so the next spots are close too
+	local function approach(spot, middle)
+		if distTo(spot) <= reach - 2 and not mover.root then
+			return
+		end
+		local lead = (middle or spot) - spot
+		if lead.Magnitude > reach * 0.4 then
+			lead = lead.Unit * (reach * 0.4)
+		end
+		flyTo(spot + lead + Vector3.new(0, math.min(6, reach * 0.4), 0))
+	end
+
+	function Builder.release()
+		releaseTools()
+		if mover.root then
+			flyTo(mover.origin.Position, true)
+			letGo()
 		end
 	end
-	for i, job in ipairs(jobs) do
-		local plannedBelow = false
-		for x = job.mn.X, job.mx.X - 1 do
-			for z = job.mn.Z, job.mx.Z - 1 do
-				if plan[cellKey(x, job.mn.Y - 1, z)] then
-					plannedBelow = true
+
+	function Builder.abort()
+		releaseTools()
+		if mover.root then
+			mover.root.CFrame = mover.origin
+			letGo()
+		end
+	end
+
+	-------------------------------- looking at blocks
+
+	local function boxOverlaps(mn, mx, mn2, mx2)
+		return mn.X < mx2.X - 0.05 and mx.X > mn2.X + 0.05
+			and mn.Y < mx2.Y - 0.05 and mx.Y > mn2.Y + 0.05
+			and mn.Z < mx2.Z - 0.05 and mx.Z > mn2.Z + 0.05
+	end
+
+	-- is there room? second value: only a call that is still in flight is in the way
+	local function roomFor(mn, mx)
+		if #partsAt((mn + mx) / 2, mx - mn - Vector3.new(0.1, 0.1, 0.1)) > 0 then
+			return false, false
+		end
+		for r in pairs(reserved) do
+			if boxOverlaps(mn, mx, r.mn, r.mx) then
+				return false, true
+			end
+		end
+		return true, false
+	end
+
+	local function reshapesFrom(position, size, job)
+		local step, total = learned.step or 1, 0
+		for _, a in ipairs(AXES) do
+			total = total + math.abs(job.mn[a] - (position[a] - size[a] / 2)) / step
+			total = total + math.abs(job.mx[a] - (position[a] + size[a] / 2)) / step
+		end
+		return total
+	end
+
+	local function claim(job, brick)
+		job.brick = brick
+		job.lastPos = brick.Position
+		claimed[brick] = job
+		addBrick(job.owner, brick)
+	end
+
+	local function free(brick, job)
+		local owner = brickOwner[brick]
+		return (claimed[brick] == nil or claimed[brick] == job) and (owner == nil or owner == job.owner)
+	end
+
+	local function closestPending(position)
+		local best, bestD
+		for req in pairs(pending) do
+			local d = (req.pos - position).Magnitude
+			if not bestD or d < bestD then
+				best, bestD = req, d
+			end
+		end
+		return best, bestD
+	end
+
+	-- the block for this job, even if the game swapped it for a new one
+	local function liveBrick(job)
+		local b = job.brick
+		if b and b.Parent then
+			return b
+		end
+		local spot = job.lastPos
+		if not b or not spot then
+			return nil
+		end
+		local best, bestD
+		for _, p in ipairs(partsAt(spot, Vector3.new(0.5, 0.5, 0.5))) do
+			if isMine(p) and claimed[p] == nil then
+				local _, incoming = closestPending(p.Position)
+				local d = (p.Position - spot).Magnitude
+				if (not incoming or incoming > 1.6) and (not bestD or d < bestD) then
+					best, bestD = p, d
 				end
 			end
 		end
-		if supportBelow(job.mn, job.mx) or (job.mn.Y <= job.owner.baseY and not plannedBelow) then
-			enqueue(i)
+		if best then
+			claim(job, best)
+		end
+		return best
+	end
+
+	-- a block of yours that is already standing where this one goes
+	local function findExisting(job)
+		local size = job.mx - job.mn
+		for _, p in ipairs(partsAt(job.tpos, size - Vector3.new(0.1, 0.1, 0.1))) do
+			if isMine(p) and free(p, job) then
+				local _, d = closestPending(p.Position)
+				local rel = p.Position - job.tpos
+				local inside = math.abs(rel.X) <= size.X / 2 + 0.1 and math.abs(rel.Y) <= size.Y / 2 + 0.1
+					and math.abs(rel.Z) <= size.Z / 2 + 0.1
+				if inside and (not d or d > 1.6) then
+					return p
+				end
+			end
+		end
+		return nil
+	end
+
+	-------------------------------- colour and material
+
+	local function enumName(material)
+		return ENUMS[material] or (material:sub(1, 1):upper() .. material:sub(2))
+	end
+
+	local function colorClose(a, b)
+		return math.abs(a.R - b.R) + math.abs(a.G - b.G) + math.abs(a.B - b.B) < 0.02
+	end
+
+	local function colorRight(job, b)
+		if colorClose(b.Color, job.color) then
+			return true
+		end
+		local ok, snapped = pcall(function()
+			return BrickColor.new(job.color).Color
+		end)
+		return ok and colorClose(b.Color, snapped)
+	end
+
+	local function painted(job, b)
+		return colorRight(job, b) and (learned["no" .. job.material] or b.Material.Name == enumName(job.material))
+	end
+
+	local function sendPaint(job, b, word)
+		pace()
+		remote("Paint"):FireServer(b, Enum.NormalId.Top, b.Position + Vector3.new(0, b.Size.Y / 2, 0),
+			CONFIG.PAINT_MODE, job.color, word, "")
+	end
+
+	local probing = false
+
+	-- The first block of a material waits for the answer, to learn which paint word works.
+	-- After that paint is sent without waiting and checked at the end.
+	local function dress(job)
+		local material = job.material
+		while probing and not learned.words[material] do
+			task.wait()
+		end
+		local b = liveBrick(job)
+		if not b or painted(job, b) then
+			return
+		end
+		if learned.words[material] then
+			sendPaint(job, b, learned.words[material])
+			return
+		end
+		probing = true
+		local ok, err = pcall(function()
+			local words = WORDS[material] or { material }
+			local colored = false
+			for _, word in ipairs(words) do
+				for _ = 1, 2 do
+					b = liveBrick(job)
+					if not b or cancelled then
+						return
+					end
+					sendPaint(job, b, word)
+					local start = os.clock()
+					repeat
+						task.wait()
+						b = liveBrick(job)
+					until not b or cancelled or os.clock() - start > patience()
+						or (colorRight(job, b) and b.Material.Name == enumName(material))
+					if b and colorRight(job, b) then
+						colored = true
+						if b.Material.Name == enumName(material) then
+							learned.words[material] = word
+							return
+						end
+						break -- painted, but this word makes another material
+					end
+				end
+			end
+			if colored then
+				learned["no" .. material] = true
+				learned.words[material] = words[1]
+			end
+		end)
+		probing = false
+		if not ok then
+			error(err, 0)
 		end
 	end
-	local head, loose = 1, 1
-	while #order < #jobs or head <= #order do
-		if head > #order then
-			while queued[loose] do
-				loose = loose + 1
-			end
-			enqueue(loose)
-		end
-		local i = order[head]
-		head = head + 1
-		local mn, mx = jobs[i].mn, jobs[i].mx
-		local function touch(x, y, z)
-			local j = plan[cellKey(x, y, z)]
-			if j and j ~= i then
-				enqueue(j, i)
-			end
-		end
-		for x = mn.X, mx.X - 1 do
-			for z = mn.Z, mx.Z - 1 do
-				touch(x, mx.Y, z)
-				touch(x, mn.Y - 1, z)
-			end
-		end
-		for y = mn.Y, mx.Y - 1 do
-			for z = mn.Z, mx.Z - 1 do
-				touch(mn.X - 1, y, z)
-				touch(mx.X, y, z)
-			end
-			for x = mn.X, mx.X - 1 do
-				touch(x, y, mn.Z - 1)
-				touch(x, y, mx.Z)
+
+	-------------------------------- reshaping
+
+	local function faceCoord(b, axis, sign)
+		return b.Position[axis] + sign * b.Size[axis] / 2
+	end
+
+	local function wrongSize(job, b)
+		return (b.Size - (job.mx - job.mn)).Magnitude > 0.05 or (b.Position - job.tpos).Magnitude > 0.05
+	end
+
+	-- can whole reshape steps turn this block into the one wanted?
+	local function lineable(job, b)
+		local step = learned.step or 1
+		for _, a in ipairs(AXES) do
+			for _, s in ipairs({ -1, 1 }) do
+				local steps = ((s == 1 and job.mx[a] or job.mn[a]) - faceCoord(b, a, s)) / step
+				if math.abs(steps - math.floor(steps + 0.5)) > 0.05 then
+					return false
+				end
 			end
 		end
-		if head % 100 == 0 then
+		return true
+	end
+
+	local function shapeSlot()
+		while os.clock() - lastShape < math.max(CONFIG.SHAPE_GAP, learned.gap or 0) do
+			task.wait()
+		end
+		lastShape = os.clock()
+	end
+
+	local function resize(job)
+		local stuck, flipped, calls = 0, false, 0
+		while not cancelled and calls < 200 do
+			local b = liveBrick(job)
+			if not b then
+				return false
+			end
+			job.lastPos = b.Position
+
+			-- growing faces first, then the biggest difference
+			local axis, sign, err
+			for _, a in ipairs(AXES) do
+				for _, s in ipairs({ -1, 1 }) do
+					local goal = s == 1 and job.mx[a] or job.mn[a]
+					local e = (goal - faceCoord(b, a, s)) * s
+					if math.abs(e) > math.max(0.02, (learned.step or 0) * 0.5) and (not err or e > err) then
+						axis, sign, err = a, s, e
+					end
+				end
+			end
+			if not axis then
+				return true
+			end
+
+			-- read once per round: another block may re-measure it while this one waits
+			local step = learned.step
+			local measuring = not step
+			local n = (measuring or learned.oneByOne) and 1 or math.clamp(math.floor(math.abs(err) / step + 0.5), 1, 60)
+			local word = ((err > 0) ~= learned.invert) and "increase" or "decrease"
+			local before = faceCoord(b, axis, sign)
+			local sent = 0
+			for _ = 1, n do
+				if cancelled then
+					return false
+				end
+				shapeSlot()
+				local current = liveBrick(job)
+				if not current then
+					break -- being swapped for a new block: wait for it below
+				end
+				b, sent = current, sent + 1
+				remote("Shape"):FireServer(b, FACE[axis][sign], b.Position + UNIT[axis] * (sign * b.Size[axis] / 2), word)
+				job.lastPos = b.Position
+			end
+			calls = calls + math.max(sent, 1)
+
+			-- wait until the face arrives, or the block stops changing
+			local goal = not measuring and (sign == 1 and job.mx[axis] or job.mn[axis])
+			local position, size = b.Position, b.Size
+			local start, changedAt = os.clock(), nil
+			while not cancelled do
+				task.wait()
+				local now = os.clock()
+				local nb = liveBrick(job)
+				if nb and (nb ~= b or nb.Position ~= position or nb.Size ~= size) then
+					b, position, size = nb, nb.Position, nb.Size
+					job.lastPos = position
+					changedAt = now
+				end
+				if changedAt then
+					if not goal or math.abs(faceCoord(b, axis, sign) - goal) < 0.02 or now - changedAt > lag() + 0.2 then
+						break
+					end
+				elseif now - start > patience() then
+					break
+				end
+			end
+			if cancelled then
+				return false
+			end
+
+			local moved = (faceCoord(b, axis, sign) - before) * sign
+			if not changedAt then
+				stuck = stuck + 1
+				if stuck == 1 then
+					refresh("Shape")
+				elseif stuck == 3 and not flipped then
+					flipped = true
+					learned.invert = not learned.invert
+				elseif stuck >= 5 then
+					return false
+				end
+			else
+				stuck = 0
+				if measuring then
+					if math.abs(moved) > 0.01 and math.abs(moved) <= 4 then
+						learned.step = math.abs(moved)
+						learned.invert = (word == "increase") ~= (moved > 0)
+					end
+				elseif moved * err < 0 or math.abs(moved) > sent * step + 0.05 then
+					learned.step = nil -- not what was measured before
+				elseif math.abs(moved) < sent * step - 0.05 then
+					-- Some calls were ignored. One lost call is just lag; several close together
+					-- mean the game wants more time between them.
+					misses = misses + 1
+					if misses >= 2 and os.clock() - lastSlowdown > 2 then
+						lastSlowdown, misses, hits = os.clock(), 0, 0
+						local gap = math.max(CONFIG.SHAPE_GAP, learned.gap or 0)
+						if gap >= 0.3 then
+							learned.oneByOne = true
+						else
+							learned.gap = math.min(0.3, gap * 1.3)
+						end
+					end
+				else
+					hits = hits + sent
+					if hits >= 30 then -- going well again: speed back up
+						misses, hits = 0, 0
+						if learned.gap then
+							learned.gap = math.max(CONFIG.SHAPE_GAP, learned.gap * 0.85)
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	-------------------------------- placing
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.IgnoreWater = true
+
+	local function paintPenalty(job, source)
+		return painted(job, source) and 0 or 0.02
+	end
+
+	-- every way of putting a block in this spot, quickest first
+	local function methods(job)
+		local list, blockedByFlight = {}, false
+		local size = job.mx - job.mn
+		local function add(mode, inst, face, hit, position, landSize, extra, key)
+			local mn, mx = position - landSize / 2, position + landSize / 2
+			if mn.Y < job.floor - 0.05 or not boxOverlaps(mn, mx, job.mn, job.mx) then
+				return
+			end
+			local ok, inFlight = roomFor(mn, mx)
+			if not ok then
+				blockedByFlight = blockedByFlight or inFlight
+				return
+			end
+			table.insert(list, {
+				mode = mode, inst = inst, face = face, hit = hit, pos = position, mn = mn, mx = mx, key = key,
+				cost = reshapesFrom(position, landSize, job) * CONFIG.SHAPE_GAP + extra + (hit - job.tpos).Magnitude * 0.0001,
+			})
+		end
+
+		-- copy one of your blocks: the copy lands right beside it, same size and paint
+		for _, p in ipairs(partsAt(job.tpos, size + Vector3.new(8, 8, 8))) do
+			local other = claimed[p]
+			if isMine(p) and brickOwner[p] and not (other and not other.done) then
+				for _, a in ipairs(AXES) do
+					for _, s in ipairs({ -1, 1 }) do
+						add("normal", p, FACE[a][s], p.Position + UNIT[a] * (s * p.Size[a] / 2),
+							p.Position + UNIT[a] * (s * p.Size[a]), p.Size, 0.04 + paintPenalty(job, p),
+							string.format("%g,%g,%g%s%d", p.Position.X, p.Position.Y, p.Position.Z, a, s))
+					end
+				end
+			end
+		end
+
+		-- click a surface that touches the spot
+		local skip = { state.holo }
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player.Character then
+				table.insert(skip, player.Character)
+			end
+		end
+		rayParams.FilterDescendantsInstances = skip
+		local low = job.mn + Vector3.new(0.5, 0.5, 0.5)
+		local detail = learned.detail or Vector3.new(1, 1, 1)
+		local function probe(a, s)
+			local b, c = a == "X" and "Y" or "X", a == "Z" and "Y" or "Z"
+			local base = s == 1 and low + UNIT[a] * (size[a] - 1) or low
+			for i = 0, math.floor(size[b] + 0.5) - 1 do
+				for j = 0, math.floor(size[c] + 0.5) - 1 do
+					local result = workspace:Raycast(base + UNIT[b] * i + UNIT[c] * j, UNIT[a] * (s * 1.1), rayParams)
+					if result then
+						return result
+					end
+				end
+			end
+			return nil
+		end
+		for _, d in ipairs({ { "Y", -1 }, { "X", -1 }, { "X", 1 }, { "Z", -1 }, { "Z", 1 }, { "Y", 1 } }) do
+			local a, s = d[1], d[2]
+			local result = probe(a, s)
+			if result then
+				local hit, n = result.Position, result.Normal
+				-- on ground of uneven height a small block put on a SIDE face lands off-line
+				if a == "Y" or math.abs(job.floor - math.floor(job.floor + 0.5)) < 0.05 then
+					add("detailed", result.Instance, FACE[a][-s], hit, hit + n * (detail[a] / 2), detail, 0.06, "d" .. a .. s)
+				end
+				local root = bricksRoot()
+				if not (root and result.Instance:IsDescendantOf(root)) then
+					-- on the map a normal click makes a full block in the grid cell in front
+					local c = {}
+					for _, axis in ipairs(AXES) do
+						if axis == a then
+							c[axis] = hit[axis] - s * G / 2
+						else
+							c[axis] = math.floor(hit[axis] / G) * G + G / 2
+						end
+					end
+					add("normal", result.Instance, FACE[a][-s], hit, Vector3.new(c.X, c.Y, c.Z),
+						Vector3.new(G, G, G), 0.06, "n" .. a .. s)
+				end
+			end
+		end
+		table.sort(list, function(x, y)
+			return x.cost < y.cost
+		end)
+		return list, blockedByFlight
+	end
+
+	local function awaitBrick(request, before, seconds)
+		local start = os.clock()
+		while true do
+			local best, bestD
+			local late = os.clock() - start > seconds
+			local window = late and 8 or 3.2
+			for _, p in ipairs(partsAt(request.pos, Vector3.new(window, window, window))) do
+				if not before[p] and not claimed[p] and isMine(p) then
+					local d = (p.Position - request.pos).Magnitude
+					local nearest = closestPending(p.Position)
+					if d <= (late and 4 or 1.6) and nearest == request and (not bestD or d < bestD) then
+						best, bestD = p, d
+					end
+				end
+			end
+			if best or late or cancelled then
+				return best
+			end
 			task.wait()
 		end
 	end
 
-	local running, done, nextReady, failed, lastError = 0, 0, 1, {}, nil
-	while done < #jobs do
-		while not cancelled and not lastError and running < CONFIG.PARALLEL and nextReady <= #ready do
-			local i = ready[nextReady]
-			nextReady = nextReady + 1
-			running = running + 1
-			task.spawn(function()
-				local ok, result = pcall(buildBrick, jobs[i])
-				if not ok then
-					lastError = result
-				end
-				if not ok or not result then
-					table.insert(failed, jobs[i])
-				end
-				running = running - 1
-				done = done + 1
-				for _, child in ipairs(children[i] or {}) do
-					table.insert(ready, child)
-				end
-			end)
+	-- true = there is a block for this job, "later" = wait for another call first
+	local function place(job)
+		if liveBrick(job) then
+			return true
 		end
-		if (cancelled or lastError) and running == 0 then
-			break
+		local tried = {}
+		for attempt = 1, CONFIG.TRIES do
+			if cancelled then
+				return false
+			end
+			local existing = findExisting(job)
+			if existing then
+				claim(job, existing)
+				return true
+			end
+			if attempt == 2 then
+				refresh("Build")
+			end
+			local event = remote("Build")
+			pace()
+			local list, inFlight = methods(job)
+			local m
+			for _, option in ipairs(list) do
+				if not tried[option.key] then
+					m = option
+					break
+				end
+			end
+			m = m or list[1]
+			if not m then
+				return inFlight and "later" or false
+			end
+			local before = {}
+			for _, p in ipairs(partsAt(m.pos, Vector3.new(8, 8, 8))) do
+				before[p] = true
+			end
+			local request = { pos = m.pos }
+			local space = { mn = m.mn, mx = m.mx }
+			pending[request], reserved[space] = true, true
+			local distance, sent = distTo(m.hit), os.clock()
+			event:FireServer(m.inst, m.face, m.hit, m.mode)
+			local brick = awaitBrick(request, before, patience())
+			pending[request], reserved[space] = nil, nil
+			if brick then
+				peak = math.max(os.clock() - sent, (peak or 0) * 0.95)
+				if m.mode == "detailed" and math.max(brick.Size.X, brick.Size.Y, brick.Size.Z) < G then
+					learned.detail = brick.Size
+				end
+				if lineable(job, brick) then
+					claim(job, brick)
+					return true
+				end
+				Builder.delete({ brick }) -- it landed off-line: remove it and try another way
+			end
+			tried[m.key] = true
+			if attempt >= 2 and distance > 10 and not cancelled then
+				reach = math.max(10, math.min(reach, distance - 1)) -- this game may have a shorter range
+			end
 		end
-		setStatus(label .. " " .. done .. "/" .. #jobs)
-		task.wait()
-	end
-	if lastError then
-		error(lastError, 0)
-	end
-	if cancelled then
-		setStatus("Stopped")
-		return
+		return false
 	end
 
-	if #failed > 0 and not isRetry then
-		local again = {}
-		for _, job in ipairs(failed) do
-			if job.brick and job.brick.Parent then
-				if resizeTo(job.brick, job.mn, job.mx) then
-					mark(job.brick)
+	-------------------------------- order
+
+	-- Works out which block each block is made from: ground first, then spreading out,
+	-- preferring copies that need no reshaping.
+	local function plan(jobs)
+		local cells = {}
+		local function key(x, y, z)
+			return string.format("%g,%g,%g", x, y, z)
+		end
+		for _, job in ipairs(jobs) do
+			for x = job.mn.X, job.mx.X - 0.5 do
+				for y = job.mn.Y, job.mx.Y - 0.5 do
+					for z = job.mn.Z, job.mx.Z - 0.5 do
+						cells[key(x, y, z)] = job
+					end
+				end
+			end
+		end
+		local function touching(job)
+			local found, list = {}, {}
+			local function look(x, y, z)
+				local other = cells[key(x, y, z)]
+				if other and other ~= job and not found[other] then
+					found[other] = true
+					table.insert(list, other)
+				end
+			end
+			local mn, mx = job.mn, job.mx
+			for x = mn.X, mx.X - 0.5 do
+				for z = mn.Z, mx.Z - 0.5 do
+					look(x, mn.Y - 1, z)
+					look(x, mx.Y, z)
+				end
+				for y = mn.Y, mx.Y - 0.5 do
+					look(x, y, mn.Z - 1)
+					look(x, y, mx.Z)
+				end
+			end
+			for y = mn.Y, mx.Y - 0.5 do
+				for z = mn.Z, mx.Z - 0.5 do
+					look(mn.X - 1, y, z)
+					look(mx.X, y, z)
+				end
+			end
+			return list
+		end
+		local function fresh(job)
+			local s = job.mx - job.mn
+			return reshapes(s.X, s.Y, s.Z) * CONFIG.SHAPE_GAP + 0.06
+		end
+		local function from(source, job)
+			local best = fresh(job)
+			local size = source.mx - source.mn
+			for _, a in ipairs(AXES) do
+				for _, s in ipairs({ -1, 1 }) do
+					local position = source.tpos + UNIT[a] * (s * size[a])
+					if boxOverlaps(position - size / 2, position + size / 2, job.mn, job.mx) then
+						local same = source.color == job.color and source.material == job.material
+						local cost = reshapesFrom(position, size, job) * CONFIG.SHAPE_GAP + 0.04 + (same and 0 or 0.02)
+						best = math.min(best, cost)
+					end
+				end
+			end
+			return best
+		end
+
+		-- Parts that only touch corner to corner (the queen's crown) have no face to build
+		-- against. Find the shortest line of spare studs to them; they are deleted afterwards.
+		local SIDES = { UNIT.X, -UNIT.X, UNIT.Y, -UNIT.Y, UNIT.Z, -UNIT.Z }
+		local function supportsFor(job, isBuilt)
+			local queue, from, seen = {}, {}, {}
+			local function visit(x, y, z, parent)
+				local k = key(x, y, z)
+				if seen[k] or cells[k] or y < job.floor - 0.5 then
+					return
+				end
+				seen[k] = true
+				local at = Vector3.new(x, y, z)
+				from[at] = parent
+				table.insert(queue, at)
+			end
+			for x = job.mn.X, job.mx.X - 0.5 do
+				for y = job.mn.Y, job.mx.Y - 0.5 do
+					for z = job.mn.Z, job.mx.Z - 0.5 do
+						for _, d in ipairs(SIDES) do
+							visit(x + d.X, y + d.Y, z + d.Z, nil)
+						end
+					end
+				end
+			end
+			local head = 1
+			while queue[head] and head < 4000 do
+				local at = queue[head]
+				head = head + 1
+				local touches, onto = at.Y <= job.floor + 0.5, nil
+				for _, d in ipairs(SIDES) do
+					local other = cells[key(at.X + d.X, at.Y + d.Y, at.Z + d.Z)]
+					if other and isBuilt(other) then
+						touches, onto = true, other
+					end
+				end
+				if touches then
+					local chain = {}
+					while at do
+						local support = {
+							mn = at, mx = at + Vector3.new(1, 1, 1), tpos = at + Vector3.new(0.5, 0.5, 0.5),
+							color = job.color, material = job.material, owner = job.owner, floor = job.floor,
+							temporary = true, parent = onto, done = false, started = false,
+						}
+						cells[key(at.X, at.Y, at.Z)] = support
+						table.insert(chain, support)
+						onto = support
+						at = from[at]
+					end
+					return chain
+				end
+				for _, d in ipairs(SIDES) do
+					visit(at.X + d.X, at.Y + d.Y, at.Z + d.Z, at)
+				end
+			end
+			return {}
+		end
+
+		local cost, waiting, order = {}, {}, {}
+		local function relax(source)
+			for _, other in ipairs(touching(source)) do
+				if waiting[other] then
+					local c = from(source, other)
+					if not cost[other] or c < cost[other] then
+						cost[other], other.parent = c, source
+					end
+				end
+			end
+		end
+		for _, job in ipairs(jobs) do
+			job.parent = nil
+			waiting[job] = true
+			if job.mn.Y <= job.floor + 0.5 then
+				cost[job] = fresh(job)
+			end
+		end
+		for _ = 1, #jobs do
+			local pick
+			for _, job in ipairs(jobs) do
+				if waiting[job] and cost[job] and (not pick or cost[job] < cost[pick]) then
+					pick = job
+				end
+			end
+			if not pick then
+				for _, job in ipairs(jobs) do
+					if waiting[job] and (not pick or job.mn.Y < pick.mn.Y) then
+						pick = job
+					end
+				end
+				for _, support in ipairs(supportsFor(pick, function(other)
+					return not waiting[other]
+				end)) do
+					table.insert(order, support)
+					pick.parent = support
+				end
+			end
+			waiting[pick] = nil
+			table.insert(order, pick)
+			relax(pick)
+		end
+		return order
+	end
+
+	-------------------------------- building
+
+	local function work(job)
+		local result = place(job)
+		if result == true then
+			resize(job)
+			if not job.temporary then
+				dress(job)
+			end
+		end
+		return result
+	end
+
+	-- runs the queue, several blocks at a time, flying on when nothing is in reach
+	local function run(queue, label, tally)
+		local active, finished, head = 0, 0, 1
+		local failure = nil
+		while finished < #queue do
+			if cancelled or failure then
+				if active == 0 then
+					break
 				end
 			else
-				table.insert(again, job)
+				while queue[head] and queue[head].done do
+					head = head + 1
+				end
+				while active < CONFIG.PARALLEL do
+					local pick, far
+					local looked = 0
+					for i = head, #queue do
+						local job = queue[i]
+						if not job.started and (not job.parent or job.parent.done) and os.clock() >= (job.after or 0) then
+							if distTo(job.tpos) <= reach - 2 then
+								pick = job
+								break
+							end
+							far = far or job
+							looked = looked + 1
+							if looked > 300 then
+								break
+							end
+						end
+					end
+					if not pick and far and active == 0 then
+						approach(far.tpos, far.middle)
+						pick = far
+					end
+					if not pick or cancelled then
+						break
+					end
+					pick.started = true
+					active = active + 1
+					task.spawn(function()
+						local ok, result = pcall(work, pick)
+						active = active - 1
+						if not ok then
+							failure = result
+						elseif result == "later" then
+							pick.started, pick.after = false, os.clock() + 0.1
+							return
+						end
+						pick.done = true
+						finished = finished + 1
+						if result == true then
+							tally.good, tally.bad = tally.good + 1, 0
+						else
+							tally.bad = tally.bad + 1
+							if tally.good == 0 and tally.bad >= 8 then
+								failure = "The game isn't accepting blocks here. Check you have the Build tool and pick open, flat ground"
+							end
+						end
+					end)
+				end
 			end
+			setStatus(label .. " " .. finished .. "/" .. #queue)
+			task.wait()
 		end
-		if #again > 0 then
-			buildAll(again, "Retrying", true)
+		if failure then
+			error(failure, 0)
 		end
 	end
 
-	-- repaint anything the server skipped
-	for _ = 1, 3 do
-		task.wait(0.5)
-		local skipped = 0
+	local function isBad(job)
+		local b = liveBrick(job)
+		if job.temporary then
+			return not b
+		end
+		return not b or wrongSize(job, b) or not painted(job, b)
+	end
+
+	-- blocks that appear while building, so that none are ever left behind
+	local watching = {}
+	Builder.spawned = {}
+
+	local function noteStray(part)
+		if not next(watching) or not part:IsA("BasePart") or not isMine(part) then
+			return
+		end
+		for area in pairs(watching) do
+			local p = part.Position
+			if p.X > area.mn.X and p.X < area.mx.X and p.Y > area.mn.Y and p.Y < area.mx.Y
+				and p.Z > area.mn.Z and p.Z < area.mx.Z then
+				table.insert(area.seen, part)
+				Builder.spawned[part] = true
+				return
+			end
+		end
+	end
+
+	connect(workspace.DescendantAdded, noteStray)
+
+	Builder.live = liveBrick
+
+	-- returns how many blocks are missing or wrong
+	function Builder.build(jobs, label)
+		if #jobs == 0 then
+			return 0
+		end
+		-- one group per piece or board area, in the order given
+		local groups, byKey, areas = {}, {}, {}
 		for _, job in ipairs(jobs) do
-			local brick = job.brick
-			if brick and brick.Parent and not cancelled then
-				local c = brick.Color
-				if math.abs(c.R - job.color.R) + math.abs(c.G - job.color.G) + math.abs(c.B - job.color.B) > 0.05 then
-					skipped = skipped + 1
-					paint(brick, job)
+			local key = job.group or job.owner
+			local group = byKey[key]
+			if not group then
+				group = {}
+				byKey[key] = group
+				table.insert(groups, group)
+			end
+			job.tpos = (job.mn + job.mx) / 2
+			job.floor = job.floor or job.owner.baseY
+			job.done, job.started, job.after = false, false, nil
+			table.insert(group, job)
+		end
+		local queue, supports = {}, {}
+		for i, group in ipairs(groups) do
+			local mn, mx = group[1].mn, group[1].mx
+			for _, job in ipairs(group) do
+				mn = Vector3.new(math.min(mn.X, job.mn.X), math.min(mn.Y, job.mn.Y), math.min(mn.Z, job.mn.Z))
+				mx = Vector3.new(math.max(mx.X, job.mx.X), math.max(mx.Y, job.mx.Y), math.max(mx.Z, job.mx.Z))
+			end
+			local middle = (mn + mx) / 2
+			for _, job in ipairs(plan(group)) do
+				if job.temporary then
+					table.insert(supports, job)
+				end
+				job.middle = Vector3.new(middle.X, job.tpos.Y, middle.Z)
+				table.insert(queue, job)
+			end
+			local area = {
+				mn = mn - Vector3.new(4, 1, 4), mx = mx + Vector3.new(4, 4, 4), seen = {},
+			}
+			watching[area] = true
+			table.insert(areas, area)
+			if i % 4 == 0 then
+				task.wait()
+			end
+		end
+
+		holdAll()
+		if not remoteOf(findTool("Build")) then
+			error("Can't find your Build tool", 0)
+		end
+		local tally = { good = 0, bad = 0 }
+		run(queue, label, tally)
+
+		-- check everything and redo what the game skipped
+		for _ = 1, 3 do
+			if cancelled then
+				break
+			end
+			task.wait(lag())
+			local again = {}
+			for _, job in ipairs(queue) do
+				if isBad(job) and not (job.temporary and job.done and job.brick) then
+					job.done, job.started = false, false
+					table.insert(again, job)
+				end
+			end
+			if #again == 0 then
+				break
+			end
+			for _, job in ipairs(again) do
+				if not (job.parent and job.parent.temporary) then
+					job.parent = nil
+				end
+			end
+			run(again, "Fixing", tally)
+		end
+
+		local bad = 0
+		if not cancelled then
+			task.wait(lag())
+			for _, job in ipairs(queue) do
+				if not job.temporary and isBad(job) then
+					bad = bad + 1
 				end
 			end
 		end
-		if skipped == 0 then
-			break
-		end
-	end
-
-	local missing = 0
-	for _, job in ipairs(jobs) do
-		if not (job.brick and job.brick.Parent) then
-			missing = missing + 1
-		end
-	end
-	if not isRetry then
-		setStatus(missing == 0 and "Done!" or (missing .. " bricks failed. Stand near the middle, then press Reset Board"))
-	end
-end
-
-local function deleteBricks(list)
-	moveTools(true)
-	local snapshot = table.clone(list)
-	local function left()
-		local n = 0
-		for _, b in ipairs(snapshot) do
-			if b.Parent then
-				n = n + 1
+		-- spare blocks and supports are removed
+		local strays = {}
+		for _, job in ipairs(supports) do
+			local b = liveBrick(job)
+			if b then
+				table.insert(strays, b)
 			end
 		end
-		return n
-	end
-	for _ = 1, 3 do
-		if left() == 0 then
-			break
-		end
-		for _, b in ipairs(snapshot) do
-			if b.Parent then
-				fire("Delete", b, b.Position)
+		for _, area in ipairs(areas) do
+			for _, part in ipairs(area.seen) do
+				if part.Parent and not claimed[part] then
+					table.insert(strays, part)
+				end
 			end
 		end
-		waitFor(function()
-			return left() == 0
-		end, 1.5)
-	end
-	for i = #list, 1, -1 do
-		if not list[i].Parent then
-			brickOwner[list[i]] = nil
-			table.remove(list, i)
+		if #strays > 0 and not cancelled then
+			Builder.delete(strays)
+			for _, part in ipairs(strays) do
+				if not part.Parent then
+					brickOwner[part] = nil
+				end
+			end
 		end
+		-- keep listening a little: a late block is still tracked, so it can be deleted
+		task.delay(6, function()
+			for _, area in ipairs(areas) do
+				watching[area] = nil
+			end
+		end)
+		return bad
 	end
-	if #list > 0 then
-		setStatus(#list .. " bricks would not delete. Move closer and try again")
-	end
-end
 
--- first run: measure what "detailed" builds and how far one resize goes
-local function calibrate(spot, ground)
-	if state.cal then
-		return
-	end
-	setStatus("Testing your tools...")
-	moveTools(true)
-	local scrap = { bricks = {} }
-	local brick
-	for try = 1, 2 do
-		local w = expect(spot + Vector3.new(0.5, 0.5, 0.5), 6, scrap)
-		fire("Build", ground, Enum.NormalId.Top, spot + Vector3.new(0.5, 0.01, 0.5), "detailed")
-		waitFor(function()
-			return w.brick ~= nil
-		end, 3)
-		forget(w)
-		brick = w.brick
-		if brick then
-			break
+	-------------------------------- deleting
+
+	local function deleteRemote()
+		for _, name in ipairs({ "delete", "delet", "remov", "eras", "destroy" }) do
+			for _, box in ipairs({ LP:FindFirstChildOfClass("Backpack"), LP.Character }) do
+				for _, tool in ipairs(box:GetChildren()) do
+					if tool:IsA("Tool") and string.find(string.lower(tool.Name), name, 1, true) then
+						local event = remoteOf(tool)
+						if not event then
+							for _, d in ipairs(tool:GetDescendants()) do
+								if d:IsA("RemoteEvent") then
+									event = d
+									break
+								end
+							end
+						end
+						if event then
+							return event, tool.Name
+						end
+					end
+				end
+			end
 		end
-		if try == 1 then
-			state.equipMode = true
-			moveTools(true)
+		return nil
+	end
+
+	local function sendDelete(event, p)
+		event:FireServer(p, p.Position + Vector3.new(0, p.Size.Y / 2, 0))
+	end
+
+	local function alive(list)
+		local out = {}
+		for _, p in ipairs(list) do
+			if p.Parent then
+				table.insert(out, p)
+			end
+		end
+		return out
+	end
+
+	-- wait until removals stop arriving
+	local function settle(list)
+		local count = #alive(list)
+		local start, quiet = os.clock(), os.clock()
+		while count > 0 and os.clock() - quiet < lag() + 0.3 and os.clock() - start < 6 do
+			task.wait(0.05)
+			local now = #alive(list)
+			if now < count then
+				count, quiet = now, os.clock()
+			end
 		end
 	end
-	if not brick then
-		moveTools(false)
-		state.equipMode = false
-		error("Build did nothing. Stand closer and check you have the Build tool", 0)
+
+	local function gone(p, seconds)
+		local start = os.clock()
+		while p.Parent and os.clock() - start < seconds do
+			task.wait()
+		end
+		return not p.Parent
 	end
-	local detail, before = brick.Size.X, brick.Size.X
-	fire("Shape", brick, Enum.NormalId.Right, brick.Position + Vector3.new(before / 2, 0, 0), "increase")
-	waitFor(function()
-		return math.abs(brick.Size.X - before) > 0.01
-	end, 3)
-	local step = brick.Size.X - before
-	deleteBricks(scrap.bricks)
-	if step <= 0.01 then
-		error("The Shape tool did nothing", 0)
+
+	-- Deletes from where you stand. Only if the game refuses does your character go closer.
+	function Builder.delete(list)
+		local todo = alive(list)
+		if #todo == 0 then
+			return 0
+		end
+		local event, name = deleteRemote()
+		if not event then
+			error("Can't find your Delete tool", 0)
+		end
+		local first = todo[#todo]
+		sendDelete(event, first)
+		local anyRange = gone(first, patience())
+		if not anyRange then
+			hold(name) -- some tools only start working once they have been held
+			task.wait(0.3)
+			sendDelete(event, first)
+			anyRange = gone(first, patience())
+		end
+		if anyRange then
+			local sent = 0
+			for _ = 1, 3 do
+				local left = alive(todo)
+				if #left == 0 or cancelled then
+					break
+				end
+				for i = #left, 1, -1 do
+					if cancelled then
+						break
+					end
+					if left[i].Parent then
+						pace()
+						sendDelete(event, left[i])
+						sent = sent + 1
+						if sent % 25 == 0 then
+							setStatus("Deleting... " .. #alive(todo) .. " left")
+						end
+					end
+				end
+				settle(left)
+			end
+		end
+		local left = alive(todo)
+		if #left > 0 and not cancelled then
+			hold(name)
+			task.wait(0.2)
+			for i = #left, 1, -1 do
+				if cancelled then
+					break
+				end
+				local p = left[i]
+				if p.Parent then
+					if distTo(p.Position) > reach - 2 then
+						task.wait(lag())
+						approach(p.Position)
+					end
+					pace()
+					sendDelete(event, p)
+				end
+			end
+			settle(left)
+		end
+		return #alive(todo)
 	end
-	state.cal = { detail = detail, step = step }
 end
 
 ---------------------------------------------------------------- board and pieces
@@ -1131,33 +2056,38 @@ local function facingFor(color, forward)
 	return color == "white" and forward or -forward
 end
 
-local function newPiece(kind, color, sq, pos, facing, ground)
-	return { kind = kind, color = color, sq = sq, pos = pos, facing = facing, baseY = pos.Y, ground = ground, bricks = {}, moved = false }
+local function newPiece(kind, color, sq, pos, facing)
+	return { kind = kind, color = color, sq = sq, pos = pos, facing = facing, baseY = pos.Y, bricks = {}, moved = false }
 end
 
 local function homeSetup(sq)
 	local kind, color = homePiece(sq)
-	local piece = newPiece(kind, color, sq, squarePos(sq), facingFor(color, DIRS[state.board.dir]), state.board.ground)
+	local piece = newPiece(kind, color, sq, squarePos(sq), facingFor(color, DIRS[state.board.dir]))
 	return piece
 end
 
 -- world-space boxes of a piece (the blueprint's front is -Z)
-local function pieceJobs(piece, jobs)
+local function pieceJobs(piece, jobs, shapes)
 	jobs = jobs or {}
 	local fw = piece.facing
 	local right = rightOf(fw)
-	for _, b in ipairs(BLUEPRINTS[piece.kind]) do
+	local boxes = (shapes or BLUEPRINTS)[piece.kind]
+	for _, b in ipairs(boxes) do
 		local a = piece.pos + right * b[1] + UP * b[2] - fw * b[3]
 		local c = piece.pos + right * (b[1] + b[4]) + UP * (b[2] + b[5]) - fw * (b[3] + b[6])
+		-- heights are not rounded: the ground is not always on a whole stud
 		table.insert(jobs, {
-			mn = Vector3.new(round(math.min(a.X, c.X)), round(math.min(a.Y, c.Y)), round(math.min(a.Z, c.Z))),
-			mx = Vector3.new(round(math.max(a.X, c.X)), round(math.max(a.Y, c.Y)), round(math.max(a.Z, c.Z))),
+			mn = Vector3.new(round(math.min(a.X, c.X)), math.min(a.Y, c.Y), round(math.min(a.Z, c.Z))),
+			mx = Vector3.new(round(math.max(a.X, c.X)), math.max(a.Y, c.Y), round(math.max(a.Z, c.Z))),
 			color = piece.color == "black" and CONFIG.BLACK[b.c] or fromHex(b.c),
 			material = b.m,
 			owner = piece,
+			floor = piece.pos.Y,
 		})
 	end
-	piece.count = #BLUEPRINTS[piece.kind]
+	if not shapes then
+		piece.count = #boxes
+	end
 	return jobs
 end
 
@@ -1165,22 +2095,43 @@ local function boardJobs(board)
 	local fw = DIRS[board.dir]
 	local right = rightOf(fw)
 	local jobs = {}
-	for sq = 0, 63 do
-		local f, r = sq % 8, math.floor(sq / 8)
-		for i = 0, 2 do
-			for j = 0, 2 do
-				local c = board.center + right * ((f - 4) * 12 + 4 * i + 2) + fw * ((r - 4) * 12 + 4 * j + 2) + UP * 2
-				table.insert(jobs, {
-					mn = Vector3.new(round(c.X - 2), round(c.Y - 2), round(c.Z - 2)),
-					mx = Vector3.new(round(c.X + 2), round(c.Y + 2), round(c.Z + 2)),
-					color = (f + r) % 2 == 1 and CONFIG.LIGHT or CONFIG.DARK,
-					material = "concrete",
-					owner = board,
-				})
+	-- in areas of 2 x 2 squares, snaking, so your character hardly has to move
+	for zr = 0, 3 do
+		for step = 0, 3 do
+			local zf = zr % 2 == 0 and step or 3 - step
+			for r = zr * 2, zr * 2 + 1 do
+				for f = zf * 2, zf * 2 + 1 do
+					for i = 0, 2 do
+						for j = 0, 2 do
+							local c = board.center + right * ((f - 4) * 12 + 4 * i + 2) + fw * ((r - 4) * 12 + 4 * j + 2)
+							table.insert(jobs, {
+								mn = Vector3.new(round(c.X - 2), board.center.Y, round(c.Z - 2)),
+								mx = Vector3.new(round(c.X + 2), board.center.Y + 4, round(c.Z + 2)),
+								color = (f + r) % 2 == 1 and CONFIG.LIGHT or CONFIG.DARK,
+								material = "concrete",
+								owner = board,
+								group = "area" .. zr .. zf,
+							})
+						end
+					end
+				end
 			end
 		end
 	end
 	return jobs
+end
+
+local function deleteBricks(list)
+	Builder.delete(list)
+	for i = #list, 1, -1 do
+		if not list[i].Parent then
+			brickOwner[list[i]] = nil
+			table.remove(list, i)
+		end
+	end
+	if #list > 0 and not cancelled then
+		setStatus(#list .. " bricks would not delete. Move closer and try again")
+	end
 end
 
 local function dropPiece(piece)
@@ -1193,6 +2144,16 @@ local function dropPiece(piece)
 	end
 end
 
+local function report(missing, started)
+	if cancelled then
+		setStatus("Stopped")
+	elseif missing > 0 then
+		setStatus(missing .. " blocks failed. Clear the area, then press Reset Board")
+	else
+		setStatus(string.format("Done in %d seconds", math.floor(os.clock() - started + 0.5)))
+	end
+end
+
 local function runJob(fn)
 	if busy then
 		setStatus("Still working... press Stop to cancel")
@@ -1201,7 +2162,7 @@ local function runJob(fn)
 	busy, cancelled = true, false
 	task.spawn(function()
 		local ok, err = pcall(fn)
-		pcall(moveTools, false)
+		pcall(Builder.release)
 		busy = false
 		if not ok then
 			setStatus("Error: " .. tostring(err))
@@ -1216,21 +2177,19 @@ local function resetGame()
 	state.turn, state.ep, state.lastTo = 1, nil, nil
 end
 
-local function loadBoard(center, dir, ground)
+local function loadBoard(center, dir)
 	if state.board then
 		setStatus("Board already loaded. Press Unchess first")
 		return
 	end
 	runJob(function()
-		local fw = DIRS[dir]
-		local spot = center - rightOf(fw) * 52 - fw * 52
-		calibrate(spot, ground)
-		local board = { center = center, dir = dir, ground = ground, baseY = center.Y, bricks = {} }
+		local started = os.clock()
+		local board = { center = center, dir = dir, baseY = center.Y, bricks = {} }
 		board.jobs = boardJobs(board)
 		state.board = board
 		refreshUI()
-		local jobs = table.clone(board.jobs)
 		resetGame()
+		local jobs = {}
 		for sq = 0, 63 do
 			if homePiece(sq) then
 				local piece = homeSetup(sq)
@@ -1238,10 +2197,14 @@ local function loadBoard(center, dir, ground)
 				pieceJobs(piece, jobs)
 			end
 		end
-		buildAll(jobs, "Building")
+		local missing = Builder.build(board.jobs, "Building board")
+		if not cancelled then
+			missing = missing + Builder.build(jobs, "Building pieces")
+		end
 		if not cancelled then
 			giveMover()
 		end
+		report(missing, started) -- last, so the result stays on screen
 	end)
 end
 
@@ -1295,10 +2258,11 @@ local function resetBoard()
 			table.remove(state.pieces, table.find(state.pieces, p))
 		end
 		resetGame()
-		local jobs = {}
+		local started = os.clock()
+		local boardWork, jobs = {}, {}
 		for _, job in ipairs(state.board.jobs) do
-			if not (job.brick and job.brick.Parent) then
-				table.insert(jobs, job)
+			if not Builder.live(job) then
+				table.insert(boardWork, job)
 			end
 		end
 		for _, sq in ipairs(missing) do
@@ -1306,11 +2270,15 @@ local function resetBoard()
 			table.insert(state.pieces, piece)
 			pieceJobs(piece, jobs)
 		end
-		if #jobs > 0 then
-			buildAll(jobs, "Resetting")
-		else
+		if #boardWork + #jobs == 0 then
 			setStatus("Board reset")
+			return
 		end
+		local failed = Builder.build(boardWork, "Repairing board")
+		if not cancelled then
+			failed = failed + Builder.build(jobs, "Resetting")
+		end
+		report(failed, started)
 	end)
 end
 
@@ -1327,12 +2295,17 @@ local function unchess()
 					table.insert(bricks, brick)
 				end
 			end
+			for brick in pairs(Builder.spawned) do -- late or spare blocks
+				if brick.Parent and not brickOwner[brick] then
+					table.insert(bricks, brick)
+				end
+			end
 			setStatus("Deleting " .. #bricks .. " bricks...")
 			deleteBricks(bricks)
 			if #bricks == 0 then
 				table.clear(state.pieces)
-				table.clear(grid)
 				table.clear(brickOwner)
+				table.clear(Builder.spawned)
 				state.board = nil
 				resetGame()
 				setStatus("Board removed")
@@ -1453,7 +2426,10 @@ local function doMove(piece, to, pos, moverName)
 			rook.sq, rook.pos, rook.moved = rookTo, squarePos(rookTo), true
 			pieceJobs(rook, jobs)
 		end
-		buildAll(jobs, "Moving")
+		local missing = Builder.build(jobs, "Moving")
+		if missing > 0 then
+			setStatus(missing .. " blocks failed. Press Reset Board to repair")
+		end
 		if move then
 			local result = Engine.status(engineState())
 			if result == "checkmate" then
@@ -1470,6 +2446,7 @@ end
 ---------------------------------------------------------------- holograms
 
 local holo = new("Folder", { Name = "ChessHologram", Parent = workspace })
+state.holo = holo
 
 local function holoPart(folder, size, color, transparency, position)
 	return new("Part", {
@@ -1518,13 +2495,14 @@ local function rayFilter(includeOnly)
 		end
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = skip
+		params.RespectCanCollide = true -- look through invisible zones
 	end
 	return params
 end
 
-local function setPreview(position, ground)
-	preview.center = Vector3.new(snap4(position.X), snap4(position.Y), snap4(position.Z))
-	preview.ground = ground or preview.ground or workspace.Terrain
+local function setPreview(position)
+	-- the height is the real ground height, so the board never sinks into it or floats
+	preview.center = Vector3.new(snap4(position.X), math.floor(position.Y * 100 + 0.5) / 100, snap4(position.Z))
 end
 
 local function drawBoard()
@@ -1555,7 +2533,7 @@ local function startPreview()
 	preview.dir = axisOf(workspace.CurrentCamera.CFrame.LookVector)
 	local spot = root.Position + DIRS[preview.dir] * 60
 	local hit = workspace:Raycast(spot + UP * 60, UP * -500, rayFilter())
-	setPreview(hit and hit.Position or (spot - UP * 3), hit and hit.Instance)
+	setPreview(hit and hit.Position or (spot - UP * 3))
 end
 
 local function drawGhost(piece)
@@ -1563,7 +2541,7 @@ local function drawGhost(piece)
 	if not piece then
 		return
 	end
-	for _, job in ipairs(pieceJobs(piece)) do
+	for _, job in ipairs(pieceJobs(piece, nil, SHAPES)) do
 		holoPart(ghostHolo, job.mx - job.mn, job.color, 0.45, (job.mn + job.mx) / 2)
 	end
 end
@@ -1577,6 +2555,7 @@ end
 local gui = Instance.new("ScreenGui")
 gui.Name = "ChessGui"
 gui.ResetOnSpawn = false
+state.gui = gui
 if not pcall(function()
 	gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 end) then
@@ -1692,7 +2671,7 @@ local function rebuildContext()
 			end
 			add("Load", function()
 				if preview.center then
-					loadBoard(preview.center, preview.dir, preview.ground)
+					loadBoard(preview.center, preview.dir)
 					drawBoard()
 				end
 			end)
@@ -1748,8 +2727,8 @@ local function rebuildContext()
 				return
 			end
 			runJob(function()
-				calibrate(g.pos + Vector3.new(6, 0, 6), g.ground or workspace.Terrain)
-				local piece = newPiece(g.kind, g.color, g.sq, g.pos, g.facing, g.ground)
+				local started = os.clock()
+				local piece = newPiece(g.kind, g.color, g.sq, g.pos, g.facing)
 				local kind, color = nil, nil
 				if g.sq then
 					kind, color = homePiece(g.sq)
@@ -1757,7 +2736,7 @@ local function rebuildContext()
 				piece.moved = not (kind == g.kind and color == g.color)
 				table.insert(state.pieces, piece)
 				clearSelection()
-				buildAll(pieceJobs(piece), "Placing")
+				report(Builder.build(pieceJobs(piece), "Placing"), started)
 			end)
 		end)
 	elseif active == "mover" then
@@ -1774,6 +2753,17 @@ local function rebuildContext()
 	end
 end
 
+-- name, calls per second, seconds between reshapes
+local SPEEDS = { { "Safe", 50, 0.12 }, { "Fast", 100, 0.08 }, { "Turbo", 200, 0.05 } }
+state.speed = state.speed or 2
+local function applySpeed()
+	CONFIG.SPEED, CONFIG.SHAPE_GAP = SPEEDS[state.speed][2], SPEEDS[state.speed][3]
+	if state.learned then
+		state.learned.gap = nil
+	end
+end
+applySpeed()
+
 local main = {}
 local function mainButton(key, text, callback)
 	local order = #main + 1
@@ -1787,7 +2777,7 @@ refreshUI = function()
 		main.rules.Text = "Chess rules: " .. (state.rules and "ON" or "OFF")
 		main.white.Text = "White player: " .. state.players.white
 		main.black.Text = "Black player: " .. state.players.black
-		main.speed.Text = "Speed: " .. CONFIG.SPEED
+		main.speed.Text = "Speed: " .. SPEEDS[state.speed][1]
 	end
 	if state.board then
 		boardHolo:ClearAllChildren()
@@ -1906,19 +2896,18 @@ local function tapPieces()
 	end
 	local hit = mouse.Hit.Position
 	local sq = squareAt(hit)
-	local pos, forward, ground
+	local pos, forward
 	if sq then
-		pos, forward, ground = squarePos(sq), DIRS[state.board.dir], state.board.ground
+		pos, forward = squarePos(sq), DIRS[state.board.dir]
 	else
-		pos = Vector3.new(math.floor(hit.X / 4) * 4 + 2, round(hit.Y), math.floor(hit.Z / 4) * 4 + 2)
+		pos = Vector3.new(math.floor(hit.X / 4) * 4 + 2, math.floor(hit.Y * 100 + 0.5) / 100, math.floor(hit.Z / 4) * 4 + 2)
 		forward = state.board and DIRS[state.board.dir] or DIRS[axisOf(workspace.CurrentCamera.CFrame.LookVector)]
-		ground = mouse.Target
 	end
 	local facing = facingFor(selection.color, forward)
 	for _ = 1, selection.turns do
 		facing = rightOf(facing)
 	end
-	selection.ghost = { kind = KINDS[selection.kindIndex], color = selection.color, sq = sq, pos = pos, facing = facing, ground = ground }
+	selection.ghost = { kind = KINDS[selection.kindIndex], color = selection.color, sq = sq, pos = pos, facing = facing }
 	drawGhost(selection.ghost)
 end
 
@@ -1979,7 +2968,7 @@ local function tapMover()
 			return
 		end
 	elseif not state.rules or not chosen.sq then
-		pos = Vector3.new(math.floor(hit.X / 4) * 4 + 2, round(hit.Y), math.floor(hit.Z / 4) * 4 + 2)
+		pos = Vector3.new(math.floor(hit.X / 4) * 4 + 2, math.floor(hit.Y * 100 + 0.5) / 100, math.floor(hit.Z / 4) * 4 + 2)
 	else
 		return
 	end
@@ -2029,7 +3018,7 @@ connect(UIS.InputChanged, function(input)
 		local hit = screenRay(input, rayFilter())
 		if hit then
 			local before = preview.center
-			setPreview(hit.Position, hit.Instance)
+			setPreview(hit.Position)
 			if preview.center ~= before then
 				drawBoard()
 			end
@@ -2083,7 +3072,7 @@ local function onChat(player, text)
 	end
 	local f1, r1, f2, r2 = string.lower(text):match("^%s*([a-h])([1-8])[%s%-]*([a-h])([1-8])%s*$")
 	if f1 and state.board and state.rules and state.players[colorName(state.turn)] == player.Name then
-		local from = (tonumber(r1) - 1) * 8 + string.byte(f1) - 97
+		local from =(tonumber(r1) - 1) * 8 + string.byte(f1) - 97
 		local to = (tonumber(r2) - 1) * 8 + string.byte(f2) - 97
 		local piece = pieceOn(from)
 		if piece and doMove(piece, to, nil, player.DisplayName) then
@@ -2130,11 +3119,7 @@ end)
 
 ---------------------------------------------------------------- main menu
 
-mainButton("chess", "/chess  (board case)", giveChess)
-mainButton("manual", "/manual  (pieces tool)", givePieces)
-mainButton("mover", "/mover  (move pieces)", giveMover)
 mainButton("reset", "Reset Board", resetBoard)
-mainButton("unchess", "/unchess  (delete all)", unchess)
 mainButton("rating", "Rating checker", function()
 	command(state.rating and "/off rating checker" or "/rating checker")
 end)
@@ -2157,7 +3142,8 @@ mainButton("black", "Black player", function()
 	cyclePlayer("black")
 end)
 mainButton("speed", "Speed", function()
-	CONFIG.SPEED = CONFIG.SPEED >= 500 and 100 or CONFIG.SPEED + 100
+	state.speed = state.speed % #SPEEDS + 1
+	applySpeed()
 end)
 mainButton("stop", "Stop building", function()
 	cancelled = true
@@ -2221,13 +3207,13 @@ for _, owner in ipairs(owners) do
 	for _, b in ipairs(owner.bricks) do
 		if b.Parent then
 			brickOwner[b] = owner
-			mark(b)
 		end
 	end
 end
 
 env.ChessCleanup = function()
 	cancelled = true
+	Builder.abort()
 	endDrag()
 	for _, c in ipairs(connections) do
 		c:Disconnect()
