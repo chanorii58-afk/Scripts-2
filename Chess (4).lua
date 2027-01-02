@@ -15,14 +15,16 @@ local CONFIG = {
 	GLIDE_SPEED = 60, -- studs a second while building
 	DELETE_RATE = 400, -- delete calls a second (lowered automatically if the game drops some)
 	TRIES = 4, -- attempts per block
+	GRIEF_PAINTS = 3, -- blocks someone paints before "(name) is griefing" is said
+	GRIEF_DELETES = 1, -- the same for blocks they delete
 	PAINT_MODE = "both \u{1F91D}",
 	LIGHT = Color3.fromRGB(255, 255, 255),
 	DARK = Color3.fromRGB(64, 64, 64),
 	-- blueprint colour -> black team colour (white team keeps the blueprint colours)
 	BLACK = {
 		C0C0C0 = Color3.fromRGB(30, 30, 30),
-		["808080"] = Color3.fromRGB(125, 20, 20),
-		["404040"] = Color3.fromRGB(255, 0, 0),
+		["808080"] = Color3.fromRGB(12, 12, 12),
+		["404040"] = Color3.fromRGB(100, 100, 100),
 	},
 }
 
@@ -47,6 +49,11 @@ local busy, cancelled = false, false
 local lastWork = -math.huge
 local setStatus, refreshUI, giveMover, gui, status, shownName
 local ui, Bots, Game = {}, {}, {}
+-- the script marks each block before changing or removing it, so that isn't taken for griefing
+local Grief = { expected = {} }
+function Grief.ours(brick, seconds)
+	Grief.expected[brick] = os.clock() + seconds
+end
 
 local function connect(signal, fn)
 	local c = signal:Connect(fn)
@@ -142,8 +149,8 @@ local BLUEPRINTS = {
 	},
 }
 
--- the colours of the older, detailed pieces, so Unchess can still clear any that are left
-local OLD_COLORS = { "FFFFFF", "316331" }
+-- colours of older pieces (detailed ones, red trimmed ones), so Unchess can still clear any left
+local OLD_COLORS = { "FFFFFF", "316331", "7D1414", "FF0000" }
 
 ---------------------------------------------------------------- chess engine (rules + move ratings)
 --@@ENGINE_START
@@ -1030,15 +1037,32 @@ do
 		return out
 	end
 
-	-- does this move leave a piece where it can be won, for less than it took?
+	-- does this move give material away: the piece moved, or another one left to be taken?
 	function Engine.sacrifice(s, from, to)
 		local p = load(s)
-		local mine, taken = math.abs(p.b[from + 1]), math.abs(p.b[to + 1])
-		if mine < 2 or mine > 5 then
+		local played
+		for _, m in ipairs(legalList(p)) do
+			if m % 128 == from + 1 and math.floor(m / 128) % 128 == to + 1 then
+				played = m
+				break
+			end
+		end
+		if not played then
 			return false
 		end
-		p.b[to + 1], p.b[from + 1] = p.b[from + 1], 0
-		return (taken > 0 and VALUE[taken] or 0) - exchange(p.b, to + 1, -p.turn) <= -150
+		local captured = math.abs(p.b[to + 1])
+		local taken = captured > 0 and VALUE[captured] or 0
+		make(p, played)
+		local worst = 0
+		for _, reply in ipairs(legalList(p)) do
+			local target = math.floor(reply / 128) % 128
+			local kind = math.abs(p.b[target])
+			if kind >= 2 and kind <= 5 then
+				worst = math.max(worst, exchange(p.b, target, p.turn))
+			end
+		end
+		unmake(p, played)
+		return taken - worst <= -150
 	end
 
 	-- for testing: counts the positions "depth" moves ahead
@@ -1514,6 +1538,7 @@ do
 
 	local function sendPaint(job, b, word)
 		pace()
+		Grief.ours(b, 6)
 		remote("Paint"):FireServer(b, Enum.NormalId.Top, b.Position + Vector3.new(0, b.Size.Y / 2, 0),
 			CONFIG.PAINT_MODE, job.color, word, "")
 	end
@@ -1645,6 +1670,7 @@ do
 					break -- being swapped for a new block: wait for it below
 				end
 				b, sent = current, sent + 1
+				Grief.ours(b, 6)
 				remote("Shape"):FireServer(b, FACE[axis][sign], b.Position + UNIT[axis] * (sign * b.Size[axis] / 2), word)
 				job.lastPos = b.Position
 			end
@@ -2041,12 +2067,20 @@ do
 		end
 		for _, job in ipairs(jobs) do
 			job.parent = nil
-			waiting[job] = true
-			if job.mn.Y <= job.floor + 0.5 then
-				cost[job] = fresh(job)
+			if liveBrick(job) then
+				table.insert(order, job) -- already standing and only needs repainting: no supports
+			else
+				waiting[job] = true
+				if job.mn.Y <= job.floor + 0.5 then
+					cost[job] = fresh(job)
+				end
 			end
 		end
-		for _ = 1, #jobs do
+		local standing = #order
+		for i = 1, standing do
+			relax(order[i])
+		end
+		for _ = 1, #jobs - standing do
 			local pick
 			for _, job in ipairs(jobs) do
 				if waiting[job] and cost[job] and (not pick or cost[job] < cost[pick]) then
@@ -2092,6 +2126,12 @@ do
 			return not b
 		end
 		return not b or wrongSize(job, b) or not painted(job, b)
+	end
+
+	-- a block that is still standing but has been repainted or reshaped
+	function Builder.spoiled(job)
+		local b = liveBrick(job)
+		return b ~= nil and (wrongSize(job, b) or not painted(job, b))
 	end
 
 	-- may this block be started yet?
@@ -2462,6 +2502,7 @@ do
 			end
 			local p = list[i]
 			if p.Parent then
+				Grief.ours(p, 10)
 				event:FireServer(p, p.Position + Vector3.new(0, p.Size.Y / 2, 0))
 				sent = sent + 1
 			end
@@ -2985,8 +3026,19 @@ local function resetBoard()
 		local started = os.clock()
 		local jobs = {}
 		for _, job in ipairs(state.board.jobs) do
-			if not Builder.live(job) then
+			if not Builder.live(job) or Builder.spoiled(job) then
 				table.insert(jobs, job)
+			end
+		end
+		for piece in pairs(keep) do
+			local now = pieceJobs(piece) -- an older copy of the script may have used other colours
+			for i, job in ipairs(piece.jobs or {}) do
+				if now[i] and (now[i].mn - job.mn).Magnitude < 0.1 then
+					job.color = now[i].color
+				end
+				if Builder.spoiled(job) then
+					table.insert(jobs, job)
+				end
 			end
 		end
 		for _, sq in ipairs(missing) do
@@ -3404,7 +3456,9 @@ do
 			return "brilliant"
 		end
 		if isBest then
-			return m.only and "great" or "best"
+			-- the one move that works, or a quiet one that makes them pay for a blunder
+			local punish = m.given >= 0.2 and not m.capture and after >= 0.65
+			return (m.only or punish) and "great" or "best"
 		end
 		local hadMate = (m.before.mate or 0) * m.side > 0
 		local hasMate = (m.after.mate or 0) * m.side > 0
@@ -3423,6 +3477,148 @@ do
 			return "mistake"
 		end
 		return "blunder"
+	end
+end
+
+---------------------------------------------------------------- opening book
+
+local Book = {}
+do
+	-- the main lines of the common openings; a move between two of these positions is a book move
+	local LINES = {
+		-- 1.e4 e5
+		"e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8",
+		"e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 d2d3 g8f6 c2c3 a7a6 a2a4",
+		"e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d4 e5d4 c3d4 c5b4 b1c3 f6e4 e1g1",
+		"e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4",
+		"e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 c6a5 c4b5 c7c6 d5c6 b7c6",
+		"e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8e7 e1g1 e8g8",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8 h2h3",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 e8g8 c2c3 d7d5",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f6e4 d2d4 b7b5 a4b3 d7d5 d4e5 c8e6",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4 d2d4 e4d6 b5c6 d7c6 d4e5 d6f5 d1d8 e8d8",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6 e1g1 f7f6 d2d4",
+		"e2e4 e7e5 g1f3 b8c6 f1b5 f8c5 c2c3 g8f6",
+		"e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6 e4e5",
+		"e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 f8c5 c1e3 d8f6 c2c3",
+		"e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f1b5 f8b4 e1g1 e8g8 d2d3 d7d6",
+		"e2e4 e7e5 g1f3 g8f6 f3e5 d7d6 e5f3 f6e4 d2d4 d6d5 f1d3",
+		"e2e4 e7e5 g1f3 g8f6 d2d4 f6e4 f1d3 d7d5 f3e5",
+		"e2e4 e7e5 g1f3 d7d6 d2d4 e5d4 f3d4 g8f6 b1c3 f8e7",
+		"e2e4 e7e5 b1c3 g8f6 f2f4 d7d5 f4e5 f6e4 g1f3",
+		"e2e4 e7e5 b1c3 g8f6 f1c4 b8c6 d2d3",
+		"e2e4 e7e5 f1c4 g8f6 d2d3 b8c6 g1f3",
+		"e2e4 e7e5 f2f4 e5f4 g1f3 g7g5",
+		-- Sicilian
+		"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6 f2f4 f8e7",
+		"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1e3 e7e5 d4b3 c8e6 f2f3",
+		"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 f1e2 e7e5 d4b3 f8e7 e1g1 e8g8",
+		"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6 c1e3 f8g7 f2f3 e8g8 d1d2 b8c6",
+		"e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 b8c6 c1g5 e7e6 d1d2",
+		"e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5 d4b5 d7d6 c1g5 a7a6 b5a3 b7b5",
+		"e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g7g6 c2c4 f8g7 c1e3 g8f6 b1c3",
+		"e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6 b1c3 d8c7",
+		"e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 a7a6 f1d3",
+		"e2e4 c7c5 g1f3 b8c6 f1b5 g7g6 e1g1 f8g7",
+		"e2e4 c7c5 g1f3 d7d6 f1b5 c8d7 b5d7 d8d7",
+		"e2e4 c7c5 c2c3 d7d5 e4d5 d8d5 d2d4 g8f6 g1f3",
+		"e2e4 c7c5 c2c3 g8f6 e4e5 f6d5 d2d4 c5d4 g1f3",
+		"e2e4 c7c5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 d2d3 d7d6",
+		"e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3",
+		-- French, Caro-Kann and the rest of 1.e4
+		"e2e4 e7e6 d2d4 d7d5 b1c3 f8b4 e4e5 c7c5 a2a3 b4c3 b2c3 g8e7",
+		"e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7 g5e7 d8e7 f2f4",
+		"e2e4 e7e6 d2d4 d7d5 b1d2 g8f6 e4e5 f6d7 f1d3 c7c5 c2c3 b8c6",
+		"e2e4 e7e6 d2d4 d7d5 e4e5 c7c5 c2c3 b8c6 g1f3 d8b6",
+		"e2e4 e7e6 d2d4 d7d5 e4d5 e6d5 g1f3 g8f6 f1d3",
+		"e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4 h7h6 g1f3 b8d7",
+		"e2e4 c7c6 d2d4 d7d5 e4e5 c8f5 g1f3 e7e6 f1e2",
+		"e2e4 c7c6 d2d4 d7d5 e4d5 c6d5 c2c4 g8f6 b1c3 e7e6 g1f3",
+		"e2e4 c7c6 b1c3 d7d5 g1f3 c8g4 h2h3 g4f3 d1f3",
+		"e2e4 d7d6 d2d4 g8f6 b1c3 g7g6 g1f3 f8g7 f1e2 e8g8 e1g1",
+		"e2e4 g7g6 d2d4 f8g7 b1c3 d7d6",
+		"e2e4 d7d5 e4d5 d8d5 b1c3 d5a5 d2d4 g8f6 g1f3 c7c6",
+		"e2e4 d7d5 e4d5 g8f6 d2d4 f6d5 g1f3",
+		"e2e4 g8f6 e4e5 f6d5 d2d4 d7d6 g1f3",
+		-- 1.d4
+		"d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 b8d7",
+		"d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5",
+		"d2d4 d7d5 c2c4 d5c4 g1f3 g8f6 e2e3 e7e6 f1c4 c7c5 e1g1 a7a6",
+		"d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5",
+		"d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 e7e6 e2e3 b8d7 f1d3 d5c4 d3c4 b7b5",
+		"d2d4 d7d5 c2c4 e7e6 b1c3 c7c5 c4d5 e6d5 g1f3 b8c6 g2g3",
+		"d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3",
+		"d2d4 d7d5 g1f3 g8f6 c1f4 e7e6 e2e3 f8d6",
+		"d2d4 d7d5 g1f3 g8f6 e2e3 e7e6 f1d3 c7c5",
+		"d2d4 g8f6 g1f3 e7e6 c1f4 c7c5 e2e3",
+		"d2d4 g8f6 c1g5 f6e4 g5f4",
+		"d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7",
+		"d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 f2f3 e8g8 c1e3",
+		"d2d4 g8f6 c2c4 g7g6 b1c3 d7d5 c4d5 f6d5 e2e4 d5c3 b2c3 f8g7",
+		"d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5 g1f3 c7c5",
+		"d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 d1c2 e8g8 a2a3 b4c3 c2c3",
+		"d2d4 g8f6 c2c4 e7e6 g1f3 b7b6 g2g3 c8a6 b2b3 f8b4 c1d2 b4e7",
+		"d2d4 g8f6 c2c4 e7e6 g1f3 f8b4 c1d2",
+		"d2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 f8e7 g1f3 e8g8 e1g1 d5c4 d1c2",
+		"d2d4 g8f6 c2c4 c7c5 d4d5 e7e6 b1c3 e6d5 c4d5 d7d6 e2e4 g7g6",
+		"d2d4 g8f6 c2c4 c7c5 d4d5 b7b5 c4b5 a7a6",
+		"d2d4 f7f5 g2g3 g8f6 f1g2 e7e6 g1f3",
+		-- flank openings
+		"c2c4 e7e5 b1c3 g8f6 g1f3 b8c6 g2g3 d7d5 c4d5 f6d5 f1g2",
+		"c2c4 c7c5 g1f3 g8f6 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 e1g1 e8g8",
+		"c2c4 g8f6 b1c3 e7e6 e2e4 d7d5 e4e5",
+		"c2c4 c7c6 g1f3 d7d5 e2e3 g8f6",
+		"g1f3 d7d5 c2c4 e7e6 g2g3 g8f6 f1g2 f8e7 e1g1",
+		"g1f3 d7d5 c2c4 d5d4 e2e3",
+		"g1f3 d7d5 g2g3 g8f6 f1g2 e7e6 e1g1 f8e7 d2d3 e8g8 b1d2",
+		"g1f3 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 d2d4",
+		"f2f4 d7d5 g1f3 g8f6 e2e3 g7g6",
+		"b2b3 e7e5 c1b2 b8c6 e2e3",
+		"g2g3 d7d5 f1g2 g8f6 g1f3",
+	}
+	Book.lines = LINES
+	local RIGHTS = { [0] = 2, [4] = 3, [7] = 1, [56] = 8, [60] = 12, [63] = 4 } -- castling lost when these squares change
+	local known
+
+	local function build()
+		known = {}
+		for _, line in ipairs(LINES) do
+			local s = { b = {}, turn = 1, cr = 15, ep = -1 }
+			for i = 1, 64 do
+				s.b[i] = 0
+			end
+			for f, code in ipairs({ 4, 2, 3, 5, 6, 3, 2, 4 }) do
+				s.b[f], s.b[f + 8], s.b[f + 48], s.b[f + 56] = code, 1, -1, -code
+			end
+			known[Analyst.key(s)] = true
+			for uci in string.gmatch(line, "%S+") do
+				local from = (tonumber(string.sub(uci, 2, 2)) - 1) * 8 + string.byte(uci, 1) - 97
+				local to = (tonumber(string.sub(uci, 4, 4)) - 1) * 8 + string.byte(uci, 3) - 97
+				local piece = s.b[from + 1]
+				if math.abs(piece) == 6 and math.abs(to - from) == 2 then -- castling brings the rook over
+					local rook = to > from and from + 3 or from - 4
+					s.b[math.floor((from + to) / 2) + 1], s.b[rook + 1] = s.b[rook + 1], 0
+				elseif math.abs(piece) == 1 and (to - from) % 8 ~= 0 and s.b[to + 1] == 0 then -- en passant
+					s.b[to - 8 * s.turn + 1] = 0
+				end
+				s.b[to + 1], s.b[from + 1] = piece, 0
+				for _, sq in ipairs({ from, to }) do
+					local lost = RIGHTS[sq]
+					if lost then
+						s.cr = s.cr - bit32.band(s.cr, lost)
+					end
+				end
+				s.turn = -s.turn
+				known[Analyst.key(s)] = true
+			end
+		end
+	end
+
+	function Book.move(before, after)
+		if not known then
+			build()
+		end
+		return known[Analyst.key(before)] == true and known[Analyst.key(after)] == true
 	end
 end
 
@@ -3647,6 +3843,7 @@ do
 	local OTHER = { white = "black", black = "white" }
 	local LABELS = {
 		brilliant = "Brilliant Move!!",
+		book = "Book Move",
 		great = "Great Move!",
 		best = "Best Move!",
 		good = "Good Move!",
@@ -3661,6 +3858,9 @@ do
 	state.timer = state.timer or 10
 	if state.messages == nil then
 		state.messages = true
+	end
+	if state.griefAlerts == nil then
+		state.griefAlerts = true
 	end
 
 	function Game.new()
@@ -3738,6 +3938,9 @@ do
 		if job.status == "checkmate" then
 			label = "checkmate"
 			sum.n, m.given = sum.n + 1, 0
+		elseif Book.move(job.before, job.after) then
+			label = "book" -- known theory: nothing to work out, and it says nothing about skill
+			m.given = 0
 		else
 			local before = Analyst.look(job.before, DEPTH)
 			local after = job.status == "stalemate" and { cp = 0 } or Analyst.look(job.after, DEPTH)
@@ -3749,6 +3952,7 @@ do
 			end
 			label = job.forced and "forced" or Analyst.judge({
 				before = before, after = after, uci = job.uci, side = job.side, only = only, given = m.given,
+				capture = job.capture,
 				sacrifice = Engine.sacrifice(job.before, job.move.from, job.move.to),
 			})
 			local best = before.best == job.uci
@@ -3844,7 +4048,7 @@ do
 
 	-------------------------------- the game itself
 
-	function Game.finish(winner, reason)
+	function Game.finish(winner, reason, note)
 		local m = state.match
 		if m.over then
 			return
@@ -3853,7 +4057,7 @@ do
 		if winner then
 			local name = m.sides and m.sides[winner].name or NAMES[winner]
 			local how = reason == "checkmate" and "by checkmate" or reason == "time" and "on time" or "by resignation"
-			text = name .. " (" .. NAMES[winner] .. ") wins " .. how
+			text = name .. " (" .. NAMES[winner] .. ") wins " .. how .. (note and (" (" .. note .. ")") or "")
 		else
 			text = "Draw: " .. reason
 		end
@@ -3876,6 +4080,30 @@ do
 			return
 		end
 		Game.finish(OTHER[color], "resign")
+	end
+
+	-- someone left the game: if they were playing, that is a resignation
+	function Game.left(player)
+		if player == LP then
+			return
+		end
+		local m = state.match
+		local white, black = state.players.white == player.Name, state.players.black == player.Name
+		if not white and not black then
+			return
+		end
+		if m.started and not m.over and not (white and black) then
+			local color = white and "white" or "black"
+			if m.sides[color].ref ~= player.Name then
+				m.rated = false -- they had only just taken the side over
+			end
+			Game.finish(OTHER[color], "resign", player.DisplayName .. " left the game")
+		end
+		for _, color in ipairs({ "white", "black" }) do
+			if state.players[color] == player.Name then
+				state.players[color] = LP.Name
+			end
+		end
 	end
 
 	-- neither side has enough left to mate
@@ -3920,7 +4148,7 @@ do
 		local job = {
 			match = m, before = info.before, after = info.after, move = info.move, lastTo = info.lastTo,
 			uci = uci, status = status, color = color, side = color == "white" and 1 or -1,
-			kind = info.kind, name = who.name, rate = state.rating,
+			kind = info.kind, name = who.name, rate = state.rating, capture = info.victim ~= nil,
 			forced = #Engine.legalMoves(info.before) == 1,
 			text = who.name .. " moved " .. NAMES[color] .. " " .. info.kind .. " " .. uci
 				.. (info.victim and (" (took " .. info.victim .. ")") or ""),
@@ -4879,7 +5107,7 @@ end
 
 -- name, calls per second, seconds between reshapes, deletes per second
 local SPEEDS = { { "Safe", 50, 0.12, 150 }, { "Fast", 100, 0.08, 400 }, { "Turbo", 200, 0.05, 800 } }
-state.speed = state.speed or 2
+state.speed = state.speedor 2
 local function applySpeed()
 	CONFIG.SPEED, CONFIG.SHAPE_GAP, CONFIG.DELETE_RATE = SPEEDS[state.speed][2], SPEEDS[state.speed][3], SPEEDS[state.speed][4]
 	if state.learned then
@@ -5417,7 +5645,10 @@ local function playersChanged()
 	end)
 end
 connect(Players.PlayerAdded, playersChanged)
-connect(Players.PlayerRemoving, playersChanged)
+connect(Players.PlayerRemoving, function(player)
+	Game.left(player)
+	playersChanged()
+end)
 
 ---------------------------------------------------------------- game and help tabs
 
@@ -5528,6 +5759,9 @@ do
 	local messageSwitch = switchRow("messages", "Move messages", "Says each move in chat", "Chat", function()
 		state.messages = not state.messages
 	end)
+	local griefSwitch = switchRow("grief", "Grief alerts", "Says who paints or deletes your board", "Flag", function()
+		state.griefAlerts = not state.griefAlerts
+	end)
 
 	-- a card with a row of choices
 	local function choices(name, icon, title, x, step, width, list, pick)
@@ -5605,6 +5839,7 @@ do
 		rulesSwitch(state.rules)
 		ratingSwitch(state.rating)
 		messageSwitch(state.messages)
+		griefSwitch(state.griefAlerts)
 		stop.Text = state.paused and "Resume" or "Stop"
 		showTimer(table.find(TIMES, state.timer))
 		showSpeed(state.speed)
@@ -6010,7 +6245,112 @@ do
 	end
 end
 
--- the clock and the bots' turns
+---------------------------------------------------------------- grief alerts
+
+-- Roblox doesn't say who changed a block, so it is put down to the nearest player who has
+-- the Paint or Delete tool out. If nobody has, nobody is named.
+do
+	local REACH, REPEAT = 45, 60 -- studs from the block; seconds before saying it again
+	local expected = Grief.expected
+	local known = {} -- your board and piece blocks as they last looked
+	local holding = {} -- player -> when they were last seen with each tool out
+	local tally = {} -- user id -> how much they have painted and deleted
+
+	local function has(player, kind)
+		local character = player.Character
+		for _, tool in ipairs(character and character:GetChildren() or {}) do
+			if tool:IsA("Tool") and string.find(string.lower(tool.Name), kind, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function suspect(kind, at, now)
+		if not busy and has(LP, kind) then
+			return nil -- you, doing it by hand
+		end
+		local best, nearest = nil, REACH
+		for player, seen in pairs(holding) do
+			local character = player.Character
+			local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head"))
+			if root and now - (seen[kind] or -math.huge) < 3 then
+				local far = (root.Position - at).Magnitude
+				if far <= nearest then
+					best, nearest = player, far
+				end
+			end
+		end
+		return best
+	end
+
+	local function blame(kind, at, now)
+		local player = suspect(kind, at, now)
+		if not player and kind == "delete" then
+			kind = "paint" -- some games swap a painted block for a new one
+			player = suspect(kind, at, now)
+		end
+		if not player then
+			return
+		end
+		local t = tally[player.UserId] or { paint = 0, delete = 0, said = -math.huge }
+		tally[player.UserId] = t
+		t[kind] = t[kind] + 1
+		local limit = kind == "paint" and CONFIG.GRIEF_PAINTS or CONFIG.GRIEF_DELETES
+		if t[kind] >= limit and now - t.said >= REPEAT then
+			t.said, t.paint, t.delete = now, 0, 0
+			say(player.DisplayName .. " is griefing")
+			setStatus(player.DisplayName .. " is griefing. Reset board repairs it")
+		end
+	end
+
+	function Grief.watch()
+		local now = os.clock()
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LP then
+				for _, kind in ipairs({ "paint", "delete" }) do
+					if has(player, kind) then
+						holding[player] = holding[player] or {}
+						holding[player][kind] = now
+					end
+				end
+			end
+		end
+		local hits = {}
+		for brick, was in pairs(known) do
+			-- a block that has only just appeared may still be getting its colour
+			local ours = (expected[brick] or 0) > now or now - was.since < 2
+			if not Builder.standing(brick) then
+				known[brick], expected[brick] = nil, nil
+				if not ours then
+					table.insert(hits, { "delete", was.at })
+				end
+			else
+				local color, old = brick.Color, was.color
+				if brick.Material ~= was.material
+					or math.abs(color.R - old.R) + math.abs(color.G - old.G) + math.abs(color.B - old.B) > 0.02 then
+					was.color, was.material = color, brick.Material
+					if not ours then
+						table.insert(hits, { "paint", was.at })
+					end
+				end
+				was.at = brick.Position
+			end
+		end
+		for brick in pairs(brickOwner) do
+			if not known[brick] and Builder.standing(brick) then
+				known[brick] = { color = brick.Color, material = brick.Material, at = brick.Position, since = now }
+			end
+		end
+		if state.griefAlerts then
+			for _, hit in ipairs(hits) do
+				blame(hit[1], hit[2], now)
+			end
+		end
+	end
+end
+
+-- the clock, the bots' turns and the grief watch
 do
 	local since = 0
 	connect(RunService.Heartbeat, function(dt)
@@ -6023,6 +6363,7 @@ do
 		Game.tick(step)
 		Game.botTurn()
 		ui.clocks()
+		Grief.watch()
 	end)
 end
 
@@ -6058,4 +6399,3 @@ end
 
 refreshUI()
 setStatus("Chess loaded! Type /chess or tap the knight button")
-
